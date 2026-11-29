@@ -27,6 +27,18 @@ the same policy code: short-lived token scoped to the working
 directory (+ any paths named in the arguments), 600s, single
 tool, Level 3+ needs an explicit approval.
 
+Taint (R-020): every MCP client session is tainted by default — the
+per-call token is marked tainted before the tool runs, so a Level 3+
+call via MCP is locked by policy rule 8 ("tainted context: level 3+
+locked") even with a live approval, until a human clears the taint.
+The default is operator-only: the ``--no-default-taint`` startup
+flag or the ``OPENCOBOT_MCP_TAINT_DEFAULT`` env var (``0/false/no/
+off`` to opt out). The MCP client and the model cannot change it;
+there is no per-call parameter for it. Per-call tokens are
+ephemeral, so the human clear for an MCP session is the operator
+opt-out (or ``policy untaint`` on a long-lived token in the
+daemon/CLI path) — see ``docs/permission-spec.md`` §4.
+
 Nothing is ever printed to stdout except JSON-RPC responses; diagnostics
 go to stderr.
 """
@@ -59,15 +71,38 @@ PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "opencobot"
 SERVER_VERSION = "0.1.0"
 
+# Operator-only switch for the default-taint behaviour (R-020).
+# Unset or any true-ish value -> tainted by default; a false-ish
+# value opts out. Anything unrecognised fails closed to tainted.
+_MCP_TAINT_DEFAULT_ENV_VAR = "OPENCOBOT_MCP_TAINT_DEFAULT"
+_MCP_TAINT_FALSE = frozenset({"0", "false", "no", "off"})
+_MCP_TAINT_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+def _mcp_taint_default_from_env() -> bool:
+    """Whether MCP sessions are tainted by default (operator config)."""
+    raw = os.environ.get(_MCP_TAINT_DEFAULT_ENV_VAR)
+    if raw is None:
+        return True
+    value = raw.strip().lower()
+    if value in _MCP_TAINT_FALSE:
+        return False
+    if value in _MCP_TAINT_TRUE:
+        return True
+    return True
+
 
 def _log(message):
     print(f"mcp-server: {message}", file=sys.stderr, flush=True)
 
 
 class MCPServer:
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, taint_by_default=True):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        # Operator-only setting (startup flag / env var): the MCP
+        # client and the model never see or change it.
+        self._taint_by_default = bool(taint_by_default)
         self._runtime = None
         self._runtime_error = None
 
@@ -189,6 +224,20 @@ class MCPServer:
                                  "text": json.dumps({"ok": False, "verified": False,
                                                      "error": f"could not issue token: {exc}"})}] ,
                     "isError": True}
+        # R-020: every MCP session is tainted by default. Mark the
+        # per-call token tainted BEFORE the tool runs, and fail closed
+        # when marking fails — a session must never start unmarked
+        # because the marking call errored. The model-path code never
+        # clears this taint; only a human (CLI `policy untaint`, or
+        # the operator's --no-default-taint startup choice) does.
+        if self._taint_by_default:
+            from core.runtime import _token_id, mark_token_tainted
+
+            if not mark_token_tainted(policy, _token_id(token)):
+                return {"content": [{"type": "text",
+                                     "text": json.dumps({"ok": False, "verified": False,
+                                                         "error": "could not mark session tainted (fail closed)"})}] ,
+                        "isError": True}
         try:
             result = runtime.run_tool(adapt_token_for_runtime(token), name, arguments)
         except TypeError:
@@ -209,9 +258,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenCobot MCP server (stdio JSON-RPC 2.0).")
     parser.add_argument("--state-dir", default=None,
                         help="state directory (default: $OPENCOBOT_STATE or ~/.opencobot)")
+    parser.add_argument("--no-default-taint", action="store_true",
+                        help="operator opt-out: do NOT mark MCP session tokens "
+                             "tainted by default (R-020). Without this flag "
+                             "every MCP session is tainted and Level 3+ calls "
+                             "are locked until a human clears the taint. "
+                             "Env OPENCOBOT_MCP_TAINT_DEFAULT=0 also opts out.")
     args = parser.parse_args(argv)
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
-    server = MCPServer(state_dir)
+    taint_by_default = _mcp_taint_default_from_env() and not args.no_default_taint
+    server = MCPServer(state_dir, taint_by_default=taint_by_default)
     _log(f"started (state dir {state_dir})")
     try:
         for line in sys.stdin:

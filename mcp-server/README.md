@@ -35,8 +35,15 @@ Unknown methods return JSON-RPC error `-32601`; malformed JSON returns
 Each call issues a short-lived (600s) capability token scoped to the
 working directory (plus any paths named in `arguments`), for that one
 tool only, then runs it through the runtime with the policy engine.
-Level 3+ tools need an explicit approval; without one the call returns
-`isError: true` with a `needs approval` message and nothing executes.
+Every MCP session is tainted by default (R-020): the token is marked
+tainted before the tool runs, so Level 3+ calls are locked by the
+taint lock ("tainted context: level 3+ locked") even with a live
+approval, until a human clears the taint. The default is
+operator-only — start with `--no-default-taint` or set
+`OPENCOBOT_MCP_TAINT_DEFAULT=0` to opt out; the MCP client and the
+model cannot change it. With taint off, a Level 3+ call without an
+approval returns `isError: true` with a `needs approval` message and
+nothing executes.
 
 > **Standalone-mode note:** this server uses the policy engine
 > in-process (`policy.engine.PolicyEngine`), backed by the shared
