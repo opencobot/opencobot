@@ -5,9 +5,9 @@
 > **Status: Phase 3 — Windows adapter merged (PR #7), with follow-ups PRs #8, #10–#19. Phase 2 (gateway, CLI-model providers, benchmark, read-only mode, web UI) is merged. Phase 1 (Linux MVP) is merged.**
 > The Phase 0 spec and design are complete. Phase 1 adds runnable Linux code: a headless daemon, a separate policy process (`policyd`), 22 tools with `execute()` + `verify()`, capability tokens, a hash-chained audit log, a kill switch, an MCP server and a CLI. Phase 2 adds a policy-aware model gateway (roles, hybrid local/cloud routing, budgets, circuit breakers), generic CLI-model providers (opencode, kiro-cli, gpt cli, Amazon Q CLI, OpenCode, …), a capability benchmark, read-only mode and a simple localhost web UI. Phase 3 adds the Windows adapter (`adapters/windows/windows.py`, mirroring the Linux adapter function for function, per-call dispatch in `tools/definitions.py`): PowerShell `run_command`, `tasklist` process listing, PowerShell window listing, Windows path handling — **mock-verified on Linux only (107 Windows tests, 138 collected); live verification on a Windows laptop is still pending, see [docs/WINDOWS_TESTING.md](docs/WINDOWS_TESTING.md)**. Windows follow-ups since the adapter landed: named-pipe server ACLs and R-010–R-013 hardening (PR #8), Windows compat fixes (PR #10), named-pipe transport DLL fixes (PR #11), `ensure_policyd` Windows readiness (PR #12), Phase 2 follow-ups with `.bat` CLI twins (PR #13), cmd.exe quoting fixes (PRs #14–#15), daemon transport over the named pipe (PR #16), daemon-start race fix (PR #17), policyd reachability indicator (PR #18), AF_UNIX listener-test skipif (PR #19). Deferred this round: screenshots / UI Automation (honestly unavailable), Recycle Bin (state-dir trash instead) and Windows Credential Manager secrets. The named-pipe server is implemented (merged in PR #8, ADR-010, risk R-017 — `ctypes` listener, current-user + Administrators DACL, NETWORK denied, mock-verified on Linux); live verification on a Windows laptop is still pending, see [docs/WINDOWS_TESTING.md](docs/WINDOWS_TESTING.md) §6 (ADR-008, risks R-015–R-019). Live-model benchmark on a second laptop (llama3.1:8b, 2026-11-25): 1.00, 7/7 — reported in chat, not a committed results file. There is still no tagged release — do not use anything here to control a real machine until a tagged release says it is ready. See [docs/DECISIONS_LOG.md](docs/DECISIONS_LOG.md) (ADR-001 Linux-first, ADR-002 Python-only policy, ADR-003 Tauri deferred / web UI first, ADR-004 CLI providers + hybrid routing, ADR-008 Windows adapter, ADR-009 CLI-provider hardening, ADR-010 named-pipe DACL) and [docs/GATEWAY.md](docs/GATEWAY.md) for the routing matrix.
 
-## Quick start (Linux, Phase 1)
+## Quick start (Linux)
 
-Requires Python 3.10+ (3.12 tested). No model, no API key and no Docker needed — the tool engine, policy and audit log all work with no LLM running.
+Requires Python 3.10+ (3.12 tested in CI and locally). No model, no API key and no Docker needed — the tool engine, policy and audit log all work with no LLM running. Phases 1–3 are merged (Linux MVP, gateway + CLI-model providers, Windows adapter); there is still no tagged release — do not use anything here to control a real machine until a tagged release says it is ready.
 
 ```bash
 python3 -m venv .venv-opencobot
@@ -18,20 +18,26 @@ python3 -m venv .venv-opencobot
 .venv-opencobot/bin/python -m cli.opencobot_cli tool run list_dir --args-json '{"path": "."}'
 ```
 
-Start the policy engine and daemon (Unix sockets under `~/.opencobot/`, localhost only, no network port):
+Start the policy engine and daemon (Unix sockets under `~/.opencobot/`, localhost only, no network port; `daemon start` also starts `policyd` if it is not running, and `daemon stop` stops both):
 
 ```bash
 .venv-opencobot/bin/python -m cli.opencobot_cli daemon start
 .venv-opencobot/bin/python -m cli.opencobot_cli daemon status
 .venv-opencobot/bin/python -m cli.opencobot_cli audit verify
 .venv-opencobot/bin/python -m cli.opencobot_cli kill   # kill switch: blocks the next tool call
+.venv-opencobot/bin/python -m cli.opencobot_cli unkill # kill switch off again
+.venv-opencobot/bin/python -m cli.opencobot_cli daemon stop
 ```
 
 MCP server (stdio, for MCP-compatible clients):
 
 ```bash
-.venv-opencobot/bin/python mcp-server/server.py
+.venv-opencobot/bin/python -m mcp_server.server
+# or, after `pip install .`: opencobot-mcp
+# (the old path `mcp-server/server.py` still works via a compat shim)
 ```
+
+After `pip install .` the `opencobot` console script is also available, so `opencobot doctor`, `opencobot tools list` and the rest work without the `python -m cli.opencobot_cli` prefix.
 
 Level 3 tools (for example `run_command`, `delete_to_trash`) need an explicit human approval — use `policy check` / the CLI approval flow; approvals never come from model output. Each approval is bound to one exact call — the same tool, the same permission level and the same arguments (ADR-005) — so an approval for `echo 42` cannot be replayed for a different command. Capability tokens also carry a `network` flag (default off): a network call such as `run_command` with `curl` is denied unless the token was issued with `--network` (ADR-006). `delete_to_trash` never hard-deletes. On a headless server `screenshot` and `list_windows` honestly report "unavailable" instead of faking success. The Windows adapter was a stub in Phase 1 (ADR-001); the real adapter landed in Phase 3 (ADR-008) — mock-verified on Linux, live verification pending on a Windows laptop.
 
