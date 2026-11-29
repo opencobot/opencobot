@@ -66,7 +66,7 @@ def _stub_tool(level, result=None):
 
 def _load_mcp_server_module():
     spec = importlib.util.spec_from_file_location(
-        "mcp_server_under_test", REPO_ROOT / "mcp-server" / "server.py"
+        "mcp_server_under_test", REPO_ROOT / "mcp_server" / "server.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -203,7 +203,7 @@ _MODEL_PATH_FILES = [
     REPO_ROOT / "core" / "model_gateway.py",
     REPO_ROOT / "core" / "cli_providers.py",
     REPO_ROOT / "tools" / "definitions.py",
-    REPO_ROOT / "mcp-server" / "server.py",
+    REPO_ROOT / "mcp_server" / "server.py",
 ]
 
 
@@ -223,7 +223,7 @@ def test_no_model_path_code_clears_taint():
     # Positive check: the marking side IS wired in the two places
     # that must mark (runtime boundary, MCP session default).
     assert "mark_token_tainted" in (REPO_ROOT / "core" / "runtime.py").read_text()
-    assert "mark_token_tainted" in (REPO_ROOT / "mcp-server" / "server.py").read_text()
+    assert "mark_token_tainted" in (REPO_ROOT / "mcp_server" / "server.py").read_text()
 
 
 def test_taint_survives_further_tool_calls(tmp_path):

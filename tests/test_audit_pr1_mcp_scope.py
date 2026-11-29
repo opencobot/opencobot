@@ -34,7 +34,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 def _load_mcp_server():
     spec = importlib.util.spec_from_file_location(
-        "audit_pr1_mcp_server", REPO_ROOT / "mcp-server" / "server.py")
+        "audit_pr1_mcp_server", REPO_ROOT / "mcp_server" / "server.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
