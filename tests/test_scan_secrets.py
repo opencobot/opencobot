@@ -95,6 +95,24 @@ def test_allowlisted_fixture_is_not_flagged(tmp_path):
     assert scan_tree(tmp_path) == []
 
 
+def test_allowlist_accepts_windows_separators():
+    """Regression: CI ``test-windows`` failed on allowlisted files.
+
+    On Windows ``str(Path.relative_to(root))`` uses backslashes
+    (``tests\\test_gateway.py``), but ``ALLOWLISTED_FILES`` is keyed
+    with forward slashes, so the allowlist silently missed and the
+    deliberate fake secrets in those files were flagged. The
+    allowlist must accept both separator styles.
+    """
+    from evals.scan_secrets import is_allowlisted
+
+    for rel in sorted(ALLOWLISTED_FILES):
+        assert is_allowlisted(rel.replace("/", "\\")), rel
+    assert is_allowlisted("tests\\fixtures\\fake.env")
+    assert is_allowlisted("tests/fixtures/fake.env")
+    assert not is_allowlisted("tests\\test_new.py")
+
+
 def test_non_allowlisted_test_file_is_flagged(tmp_path):
     """The allowlist is per-file: a new test file with a secret fails."""
     target = tmp_path / "tests" / "test_new.py"
