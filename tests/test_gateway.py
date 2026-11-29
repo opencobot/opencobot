@@ -4,6 +4,7 @@ monkeypatched urllib.request.urlopen stand in for real providers."""
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import urllib.error
 from pathlib import Path
@@ -14,6 +15,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from core.key_store import store_key  # noqa: E402
+from core.memory import default_state_dir  # noqa: E402
 from core.model_gateway import Gateway, ProviderConfig  # noqa: E402
 
 MESSAGES = [{"role": "user", "content": "hello"}]
@@ -214,3 +217,110 @@ def test_http_connection_failure_returns_ok_false(monkeypatch):
     out = Gateway().chat("executor", MESSAGES)
     assert out["ok"] is False
     assert out["error"].startswith("model unavailable")
+
+
+# ---------------------------------------------------------------- key fallback
+# (ADR-013: env var first, UI-entered key file second, no key third.)
+
+FILE_KEY = "sk-file-KEY-FALLBACK-ONLY-7d3c"
+ENV_KEY = "sk-env-KEY-FALLBACK-ONLY-9a1e"
+
+
+def _cloud_gateway(tmp_path, transport):
+    return Gateway(
+        configs=[cloud_config()], transport=transport,
+        state_dir=str(tmp_path))
+
+
+def test_gateway_state_dir_defaults_when_not_passed(tmp_path):
+    assert Gateway().state_dir == default_state_dir()
+    assert Gateway(state_dir=str(tmp_path)).state_dir == tmp_path
+
+
+def test_file_key_used_when_env_unset(monkeypatch, tmp_path):
+    seen = {}
+
+    def transport(config, payload, headers):
+        seen.update(headers)
+        return {"text": "ok"}
+
+    store_key(tmp_path, "cloud-x", FILE_KEY)
+    monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
+    gw = _cloud_gateway(tmp_path, transport)
+    # Pre-approved: this test exercises key handling, not the cloud gate.
+    assert gw.chat("executor", MESSAGES, preapproved=True)["ok"] is True
+    assert seen.get("Authorization") == f"Bearer {FILE_KEY}"
+
+
+def test_env_key_takes_precedence_over_file_key(monkeypatch, tmp_path):
+    seen = {}
+
+    def transport(config, payload, headers):
+        seen.update(headers)
+        return {"text": "ok"}
+
+    store_key(tmp_path, "cloud-x", FILE_KEY)
+    monkeypatch.setenv("OPENCOBOT_TEST_CLOUD_KEY", ENV_KEY)
+    gw = _cloud_gateway(tmp_path, transport)
+    assert gw.chat("executor", MESSAGES, preapproved=True)["ok"] is True
+    assert seen.get("Authorization") == f"Bearer {ENV_KEY}"
+
+
+def test_no_key_means_no_authorization_but_call_still_proceeds(
+        monkeypatch, tmp_path):
+    seen = {}
+
+    def transport(config, payload, headers):
+        seen.update(headers)
+        return {"text": "ok"}
+
+    monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
+    gw = _cloud_gateway(tmp_path, transport)
+    assert gw.chat("executor", MESSAGES, preapproved=True)["ok"] is True
+    assert "Authorization" not in seen
+
+
+def test_no_key_http_failure_returns_ok_false_without_raising(
+        monkeypatch, tmp_path):
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
+    # No transport, no env key, no key file: "configured but no key"
+    # must fail gracefully (ok False), never raise.
+    gw = Gateway(configs=[cloud_config()], state_dir=str(tmp_path))
+    out = gw.chat("executor", MESSAGES, preapproved=True)
+    assert out["ok"] is False
+    assert out["error"].startswith("model unavailable")
+
+
+def test_key_lookup_failure_never_breaks_the_request(monkeypatch, tmp_path):
+    seen = {}
+
+    def transport(config, payload, headers):
+        seen.update(headers)
+        return {"text": "ok"}
+
+    def broken_read_key(*args, **kwargs):
+        raise RuntimeError("key store exploded")
+
+    monkeypatch.setattr("core.model_gateway.read_key", broken_read_key)
+    monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
+    gw = _cloud_gateway(tmp_path, transport)
+    assert gw.chat("executor", MESSAGES, preapproved=True)["ok"] is True
+    assert "Authorization" not in seen  # no key, but no crash either
+
+
+def test_file_key_never_appears_in_logs_or_errors(monkeypatch, tmp_path, caplog):
+    def transport(config, payload, headers):
+        raise RuntimeError("provider boom")
+
+    store_key(tmp_path, "cloud-x", FILE_KEY)
+    monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
+    gw = _cloud_gateway(tmp_path, transport)
+    with caplog.at_level(logging.DEBUG):
+        out = gw.chat("executor", MESSAGES, preapproved=True)
+    assert out["ok"] is False
+    assert FILE_KEY not in caplog.text
+    assert FILE_KEY not in (out.get("error") or "")

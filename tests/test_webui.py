@@ -5,12 +5,16 @@ with urllib. No network beyond loopback, no framework, no CDN.
 """
 
 import json
+import os
+import re
 import socket
+import stat
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -18,8 +22,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.memory import Memory  # noqa: E402
+from core.orchestrator import load_orchestrator_config  # noqa: E402
+from policy.audit import AuditLog  # noqa: E402
 from policy.client import PolicyClient, PolicyUnavailable  # noqa: E402
-from policy.engine import PolicyEngine  # noqa: E402
+from policy.engine import PolicyEngine, argument_hash  # noqa: E402
 from policy.policyd import _load_or_create_auth, serve  # noqa: E402
 from tests._procutil import kill_pid_file, unique_policyd_pipe  # noqa: E402
 from tests.test_policy import _RecordingTransport  # noqa: E402
@@ -549,3 +556,407 @@ def test_cli_gateway_providers_and_benchmark_errors(ui_state):
     assert proc.returncode == 2
     assert "llama3.1" in proc.stderr
     assert "failed before benchmark" in proc.stderr
+
+
+# -- web UI redesign: approvals inbox, tokens, runs, models --------------
+
+def fetch_form_auth(server, path, fields, headers=None):
+    """POST urlencoded form fields with the real token.
+
+    The browser L3 / inbox forms post urlencoded bodies, not JSON,
+    so these tests go through the form branch of _read_body.
+    Returns (status, body).
+    """
+    body = urllib.parse.urlencode(fields).encode("utf-8")
+    hdrs = {"Authorization": f"Bearer {server['token']}",
+            "Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{server['port']}{path}",
+        data=body, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8")
+
+
+def _gateway_tmp(monkeypatch, tmp_path):
+    """Point the gateway writers at a scratch file, never the real config.
+
+    The writers resolve their file from OPENCOBOT_GATEWAY_CONFIG
+    (else ~/.config/opencobot/gateway.json); every test that calls
+    the orchestrator/provider endpoints sets this first.
+    """
+    path = tmp_path / "gateway.json"
+    monkeypatch.setenv("OPENCOBOT_GATEWAY_CONFIG", str(path))
+    return path
+
+
+def _seed_denied_l3_call(state_dir, token_id="tok-inbox",
+                         args=None):
+    """One denied L3 call in the audit log, as PolicyEngine.check writes it.
+
+    Audit entries carry only the argument hash, never raw args
+    (R-007/R-024); the inbox flow re-approves from that hash.
+    Returns the arg_hash.
+    """
+    args = {"argv": ["echo", "hi"]} if args is None else args
+    AuditLog(state_dir / "audit.jsonl").append({
+        "type": "policy_decision",
+        "tool": "run_command",
+        "level": 3,
+        "arg_hash": argument_hash(args),
+        "allowed": False,
+        "reason": "level 3 requires approval",
+        "needs_approval": True,
+        "token_id": token_id,
+    })
+    return argument_hash(args)
+
+
+# -- approvals inbox: approve by hash --------------------------------------
+
+def test_approve_by_hash_inbox_flow(server):
+    engine = PolicyEngine(server["state_dir"])
+    args = {"argv": ["echo", "hi"]}
+    arg_hash = _seed_denied_l3_call(server["state_dir"], args=args)
+    assert engine.has_approval("tok-inbox", "run_command", 3, args) is False
+    backend = WebUIBackend(server["state_dir"])
+    assert any(p["token_id"] == "tok-inbox"
+               and p["arg_hash"] == arg_hash
+               for p in backend.pending_approvals())
+    status, body = fetch_auth(server, "/")
+    assert status == 200
+    assert "Waiting for you" in body
+    assert "tok-inbox" in body
+    status, body = fetch_auth(server, "/api/approvals/by-hash", method="POST",
+                              data={"token_id": "tok-inbox",
+                                    "tool_name": "run_command",
+                                    "level": 3, "arg_hash": arg_hash})
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload["approval_id"]
+    # The hash path approves exactly that call -- and no other.
+    assert engine.has_approval("tok-inbox", "run_command", 3, args) is True
+    assert engine.has_approval("tok-inbox", "run_command", 3,
+                               {"argv": ["echo", "bye"]}) is False
+    # The inbox no longer lists it, and the page says so.
+    assert backend.pending_approvals() == []
+    _, body = fetch_auth(server, "/")
+    assert "Nothing is waiting" in body
+
+
+def test_approve_by_hash_rejects_bad_hash_and_missing_token(server):
+    arg_hash = argument_hash({"argv": ["echo", "hi"]})
+    # Too short to be a SHA-256 digest.
+    status, _ = fetch_auth(server, "/api/approvals/by-hash", method="POST",
+                           data={"token_id": "tok-x", "tool_name": "run_command",
+                                 "level": 3, "arg_hash": "deadbeef"})
+    assert status == 400
+    # 64 chars but uppercase: argument_hash() output is lowercase hex.
+    status, _ = fetch_auth(server, "/api/approvals/by-hash", method="POST",
+                           data={"token_id": "tok-x", "tool_name": "run_command",
+                                 "level": 3, "arg_hash": "A" * 64})
+    assert status == 400
+    # A well-formed hash with no token_id is still a 400.
+    status, _ = fetch_auth(server, "/api/approvals/by-hash", method="POST",
+                           data={"tool_name": "run_command",
+                                 "level": 3, "arg_hash": arg_hash})
+    assert status == 400
+    # Nothing was recorded by any of the rejected attempts.
+    assert PolicyEngine(server["state_dir"]).has_approval(
+        "tok-x", "run_command", 3, {"argv": ["echo", "hi"]}) is False
+
+
+# -- per-tool tokens (L3 flow) ----------------------------------------------
+
+def _token_fields(**extra):
+    fields = {"tool_name": "run_command",
+              "arg_argv": '["echo", "hi"]',
+              "duration_seconds": "600"}
+    fields.update(extra)
+    return fields
+
+
+def test_tokens_mint_l3_approval_json(server):
+    engine = PolicyEngine(server["state_dir"])
+    fields = _token_fields(scope_folders=str(server["state_dir"]))
+    status, body = fetch_form_auth(server, "/api/tokens", fields)
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    token_id = payload["token"]["token_id"]
+    assert token_id
+    assert payload["approval_id"]
+    assert payload["tool_name"] == "run_command"
+    assert payload["level"] == 3
+    # The minted token's approval covers exactly this call.
+    assert engine.has_approval(token_id, "run_command", 3,
+                               {"argv": ["echo", "hi"]}) is True
+    assert engine.has_approval(token_id, "run_command", 3,
+                               {"argv": ["echo", "bye"]}) is False
+
+
+def test_tokens_html_page_shows_token_once(server):
+    engine = PolicyEngine(server["state_dir"])
+    fields = _token_fields(scope_folders=str(server["state_dir"]))
+    status, body = fetch_form_auth(server, "/api/tokens", fields,
+                                   headers={"Accept": "text/html"})
+    assert status == 200
+    assert "<script" not in body.lower()
+    match = re.search(r"Token id: <code>([^<]+)</code>", body)
+    assert match, "token page must show the token id"
+    assert engine.has_approval(match.group(1), "run_command", 3,
+                               {"argv": ["echo", "hi"]}) is True
+
+
+def test_tokens_rejects_unknown_tool_and_missing_arg(server):
+    status, body = fetch_form_auth(server, "/api/tokens",
+                                   {"tool_name": "no-such-tool"})
+    assert status == 400
+    assert "unknown tool" in body
+    # run_command requires argv; a form with no arg_argv is a 400.
+    status, body = fetch_form_auth(
+        server, "/api/tokens",
+        {"tool_name": "run_command",
+         "scope_folders": str(server["state_dir"])})
+    assert status == 400
+    assert "argv" in body
+
+
+# -- runs ---------------------------------------------------------------------
+
+def test_runs_lists_newest_first_and_retry_needs_daemon(server):
+    memory = Memory(server["state_dir"])
+    memory.store("orchestrator:proj-a:last_run", {
+        "run_id": "run-a", "task": "task A",
+        "ts": "2026-11-29T01:00:00+00:00", "summary": {"ok": True}})
+    memory.store("orchestrator:proj-b:last_run", {
+        "run_id": "run-b", "task": "task B",
+        "ts": "2026-11-29T02:00:00+00:00",
+        "summary": {"ok": False, "error": "boom"}})
+    status, body = fetch_auth(server, "/api/runs")
+    assert status == 200
+    runs = json.loads(body)["runs"]
+    assert [r["run_id"] for r in runs] == ["run-b", "run-a"]
+    assert runs[0]["task"] == "task B"
+    assert runs[0]["project"] == "proj-b"
+    assert runs[0]["summary"] == {"ok": False, "error": "boom"}
+    assert runs[1]["project"] == "proj-a"
+    # The fixture runs policyd only, no daemon: retry is a 503.
+    status, body = fetch_auth(server, "/api/runs/run-b/retry",
+                              method="POST", data={})
+    assert status == 503
+    assert json.loads(body)["error"] == "daemon unreachable"
+
+
+# -- gateway orchestrator (architect + workers) -------------------------------
+
+def test_gateway_orchestrator_write_and_unknown_architect(
+        server, tmp_path, monkeypatch):
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    assert not gw_path.exists()
+    status, body = fetch_auth(server, "/api/gateway/orchestrator",
+                              method="POST",
+                              data={"architect": "ollama-local",
+                                    "workers": ["openai-compatible"]})
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload["orchestrator"] == {"architect": "ollama-local",
+                                       "workers": ["openai-compatible"]}
+    assert load_orchestrator_config(str(gw_path)) == {
+        "architect": "ollama-local", "workers": ["openai-compatible"]}
+    # An unknown architect is a 400 and the file is untouched.
+    before = gw_path.read_bytes()
+    status, _ = fetch_auth(server, "/api/gateway/orchestrator",
+                           method="POST",
+                           data={"architect": "no-such-provider",
+                                 "workers": []})
+    assert status == 400
+    assert gw_path.read_bytes() == before
+
+
+def test_gateway_orchestrator_rejected_config_untouched(
+        server, tmp_path, monkeypatch):
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    # A providers entry the loader rejects: a new name with no kind.
+    gw_path.write_text(json.dumps(
+        {"providers": [{"name": "typo-provider"}]}), encoding="utf-8")
+    before = gw_path.read_bytes()
+    status, _ = fetch_auth(server, "/api/gateway/orchestrator",
+                           method="POST",
+                           data={"architect": "ollama-local",
+                                 "workers": ["openai-compatible"]})
+    assert status == 400
+    assert gw_path.read_bytes() == before
+
+
+# -- gateway providers (cloud add flow) ---------------------------------------
+
+def test_gateway_provider_add_stores_key_0600(server, tmp_path, monkeypatch):
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    key = "sk-test-KEY-9f8e7d6c5b4a"
+    status, body = fetch_auth(server, "/api/gateway/providers",
+                              method="POST",
+                              data={"name": "test-cloud",
+                                    "kind": "openai-compatible",
+                                    "base_url": "https://api.example.test/v1",
+                                    "model": "test-model",
+                                    "egress": "cloud-backed",
+                                    "api_key": key})
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert payload["provider"]["name"] == "test-cloud"
+    assert payload["key_stored"] is True
+    # The key is never echoed: not in the response, not in gateway.json.
+    assert key not in body
+    raw = gw_path.read_text(encoding="utf-8")
+    assert key not in raw
+    entries = json.loads(raw)["providers"]
+    assert [e["name"] for e in entries] == ["test-cloud"]
+    assert entries[0]["kind"] == "openai-compatible"
+    assert entries[0]["model"] == "test-model"
+    # ... it lives only in the 0600 key file under the state dir.
+    key_path = server["state_dir"] / "secrets" / "test-cloud.key"
+    assert key_path.is_file()
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert key_path.read_text(encoding="utf-8").strip() == key
+
+
+def test_gateway_provider_add_rejects_unknown_kind(server, tmp_path,
+                                                   monkeypatch):
+    _gateway_tmp(monkeypatch, tmp_path)
+    status, _ = fetch_auth(server, "/api/gateway/providers",
+                           method="POST",
+                           data={"name": "bad-kind", "kind": "nope-kind",
+                                 "api_key": "sk-test-KEY-aaa"})
+    assert status == 400
+    # Validation happens before the key is stored: no key file.
+    assert not (server["state_dir"] / "secrets" / "bad-kind.key").exists()
+
+
+def test_gateway_provider_add_rejects_key_carrying_entry(
+        server, tmp_path, monkeypatch):
+    # The HTTP handler never puts an api_key into the entry (it is
+    # the pasted-key field), so the entry-level rejection is covered
+    # at the backend: an entry carrying a key value is a ValueError
+    # and no key file is created.
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    backend = WebUIBackend(server["state_dir"])
+    with pytest.raises(ValueError, match="api_key"):
+        backend.add_provider({"name": "bad-entry",
+                              "kind": "openai-compatible",
+                              "api_key": "sk-test-KEY-bbb"})
+    assert not (server["state_dir"] / "secrets" / "bad-entry.key").exists()
+    assert not gw_path.exists()
+
+
+# -- rendering + enriched providers --------------------------------------------
+
+def test_status_page_redesign_sections(server):
+    status, body = fetch_auth(server, "/")
+    assert status == 200
+    assert "Waiting for you" in body
+    assert "Nothing is waiting" in body
+    assert "<style>" in body
+    assert "No approval needed" in body
+    assert 'name="arg_argv"' in body
+    assert "Models" in body
+    assert "OpenCobot" in body and "Read-only" in body
+    assert "<script" not in body.lower()
+    assert "cdn" not in body.lower()
+
+
+def test_providers_enriched_records(server):
+    _, body = fetch_auth(server, "/api/providers")
+    providers = json.loads(body)["providers"]
+    assert [p["name"] for p in providers] == ["ollama-local",
+                                              "openai-compatible"]
+    for provider in providers:
+        assert provider["kind"] and provider["model"]
+        assert provider["egress"] == "local-only"
+        assert isinstance(provider["reachable"], bool)
+        assert isinstance(provider["daily_usage"], int)
+        assert isinstance(provider["monthly_usage"], int)
+        assert isinstance(provider["roles"], list)
+        assert provider["key_status"] in (
+            "local", "env", "stored", "missing")
+
+
+def test_status_page_does_not_stall_on_hung_providers(
+        server, tmp_path, monkeypatch):
+    """GET / must not stall on provider reachability probes (PR #68).
+
+    Three providers point at a tar-pit: a listener that accepts
+    connections and never answers. Probing them serially at the
+    gateway's 2s default would stall the page for ~6s — past the 5s
+    client timeout, which is what failed test-windows on PR #68
+    (test_r013_session_cookie_authenticates, whose only extra step
+    over the passing cookie tests is GET /). Probes run in parallel
+    with a 1s budget, so the page loads in ~1s however many providers
+    hang.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+    held = []
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                listener.settimeout(0.2)
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            held.append(conn)  # never read, never answer, never close
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        gw = {"providers": [
+            {"name": "hung-a", "kind": "ollama",
+             "base_url": f"http://127.0.0.1:{port}", "model": "x"},
+            {"name": "hung-b", "kind": "openai-compatible",
+             "base_url": f"http://127.0.0.1:{port}/v1", "model": "y"},
+            {"name": "hung-c", "kind": "ollama",
+             "base_url": f"http://127.0.0.1:{port}", "model": "z"},
+        ]}
+        path = tmp_path / "gateway.json"
+        path.write_text(json.dumps(gw))
+        monkeypatch.setenv("OPENCOBOT_GATEWAY_CONFIG", str(path))
+        start = time.monotonic()
+        status, body = fetch_auth(server, "/")
+        elapsed = time.monotonic() - start
+        assert status == 200
+        assert "OpenCobot" in body
+        assert elapsed < 4, (
+            f"status page took {elapsed:.2f}s with hung providers")
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        for conn in held:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        listener.close()
+
+
+def test_benchmark_html_page_for_browsers(server):
+    status, body = fetch_auth(server, "/api/benchmark",
+                              headers={"Accept": "text/html"})
+    assert status == 200
+    assert "Benchmark" in body
+    assert "ollama-local" in body
+    assert "<style>" in body
+    assert "<script" not in body.lower()

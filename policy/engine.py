@@ -230,6 +230,62 @@ class PolicyEngine:
         _write_json_0600(self._approvals_path, approvals)
         return approval_id
 
+    def approve_with_hash(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int | None = None,
+        arg_hash: str = "",
+        duration_seconds: int = 600,
+    ) -> str:
+        """Record a human approval for exactly one call, by argument hash.
+
+        NEW /policy entry point for the web UI "Waiting for you" inbox:
+        this is the re-approval path for audit ``policy_decision``
+        entries whose raw args were never stored (R-007/R-024) — only
+        the argument hash is in the audit log, so the exact call can
+        only be re-approved from that hash, not from args.
+
+        The binding is identical to :meth:`approve`: the approval is
+        bound to ``(token_id, tool_name, level, arg_hash)`` and matches
+        a later :meth:`check` only when ``argument_hash(args)`` equals
+        the supplied hash. Only the hash is stored, never raw args.
+
+        ``arg_hash`` must be exactly the output format of
+        :func:`argument_hash`: a 64-character lowercase hex SHA-256
+        digest. Anything else raises ``ValueError`` — an approval
+        recorded with a hash that can never match a real check would
+        be a silent no-op, so it is rejected here, never recorded.
+        Returns the approval id.
+        """
+        if (
+            not isinstance(arg_hash, str)
+            or len(arg_hash) != 64
+            or any(c not in "0123456789abcdef" for c in arg_hash)
+        ):
+            raise ValueError(
+                "arg_hash must be a 64-character lowercase hex "
+                "SHA-256 digest (the output of argument_hash)"
+            )
+        approvals = _read_json(self._approvals_path, [])
+        if not isinstance(approvals, list):
+            approvals = []
+        approval_id = secrets.token_hex(16)
+        now = time.time()
+        approvals.append(
+            {
+                "id": approval_id,
+                "token_id": token_id,
+                "tool_name": tool_name,
+                "level": level,
+                "arg_hash": arg_hash,
+                "issued_at": now,
+                "expires_at": now + duration_seconds,
+            }
+        )
+        _write_json_0600(self._approvals_path, approvals)
+        return approval_id
+
     def revoke_approval(self, approval_id: str) -> bool:
         """Remove an approval by id; True when one was removed."""
         approvals = _read_json(self._approvals_path, [])
