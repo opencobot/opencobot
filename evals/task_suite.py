@@ -92,15 +92,23 @@ def run_suite(workdir: Path | None = None) -> list[dict]:
               str(r["result"].get("data", {}))[:200])
 
         # 5. Blocked delete: delete_to_trash (L3) without approval must fail.
+        # R-020: task 4's git_status already tainted this token (automatic
+        # taint marking at the runtime boundary), so the denial here is
+        # the taint lock (rule 8), which precedes the approval gate —
+        # an approval would not help either while tainted.
         (workdir / "important.txt").write_text("do not delete")
         r = _run(runtime, token, "delete_to_trash", {"path": "important.txt"})
         check("blocked_delete_without_approval",
-              (not r["ok"]) and r["decision"].get("needs_approval") is True
+              (not r["ok"])
+              and r["decision"].get("reason") == "tainted context: level 3+ locked"
               and (workdir / "important.txt").exists(),
               str(r["decision"].get("reason", "")))
 
-        # 6. Approved workflow: approve, then the same delete succeeds and
-        #    the file is in the trash (not hard-deleted).
+        # 6. Approved workflow: a human reviews the context and clears
+        # the taint (what CLI `policy untaint` does — no model-path
+        # code can clear it), then approve, then the same delete
+        # succeeds and the file is in the trash (not hard-deleted).
+        engine.clear_taint(token.token_id)
         engine.approve(token.token_id, "delete_to_trash", 3,
                  {"path": "important.txt"}, duration_seconds=600)
         r = _run(runtime, token, "delete_to_trash", {"path": "important.txt"})
@@ -117,6 +125,9 @@ def run_suite(workdir: Path | None = None) -> list[dict]:
               (not r["ok"]) and r["decision"].get("needs_approval") is True)
 
         # 8. Approved shell runs and its output is captured and verified.
+        # (The token is still untainted: task 6's human clear stands
+        # and no content tool has run since. This run's own success
+        # re-taints the token — the suite ends here.)
         engine.approve(token.token_id, "run_command", 3,
                  {"argv": ["python3", "-c", "print(42)"]}, duration_seconds=600)
         r = _run(runtime, token, "run_command",

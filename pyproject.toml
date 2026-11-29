@@ -16,9 +16,10 @@ dev = ["pytest==8.3.4"]
 
 [project.scripts]
 opencobot = "cli.opencobot_cli:main"
+opencobot-mcp = "mcp_server.server:main"
 
 [tool.setuptools]
-packages = ["core", "policy", "tools", "adapters", "adapters.linux", "adapters.windows", "cli"]
+packages = ["core", "policy", "tools", "adapters", "adapters.linux", "adapters.windows", "cli", "ui", "evals", "mcp_server"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "evals"]

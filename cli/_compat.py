@@ -38,6 +38,7 @@ __all__ = [
     "tool_is_network_call",
     "ensure_policyd",
     "token_scope_folders",
+    "resolve_allowed_roots",
     "normalize_check_result",
     "adapt_token_for_runtime",
     "normalize_run_result",
@@ -403,10 +404,22 @@ def ensure_policyd(state_dir, wait_seconds=5.0):
 def token_scope_folders(args, cwd=None):
     """Folders for a least-privilege token: cwd plus any existing paths in args.
 
-    The user explicitly named those paths on the command line / in the
-    MCP call, so scoping the token to them (plus the working directory)
-    is least privilege without making ``tool run`` unusable from a
-    different cwd (e.g. tests listing a tmp dir).
+    CLI-ONLY (R-031 / ADR-014): this is the human path. The human
+    typing ``tool run`` / ``policy check`` / ``policy approve`` at
+    their own terminal is the operator, so the paths they explicitly
+    named on the command line are an operator grant — scoping the
+    token to them (plus the working directory) is least privilege
+    without making ``tool run`` unusable from a different cwd (e.g.
+    tests listing a tmp dir).
+
+    The MCP server and the daemon MUST NEVER call this: their call
+    arguments come from a model (or from content the model read),
+    not from the operator, so letting arguments widen the token
+    lets the caller grant itself access to any existing path —
+    including the state dir / audit log (R-031). Those servers take
+    their scope from :func:`resolve_allowed_roots` instead: an
+    explicit operator grant at startup, defaulting to the working
+    directory only.
     """
     cwd = Path(cwd or os.getcwd()).expanduser().resolve()
     folders = {str(cwd)}
@@ -424,6 +437,38 @@ def token_scope_folders(args, cwd=None):
                         resolved = candidate.resolve()
                         folders.add(str(resolved if resolved.is_dir() else resolved.parent))
     return sorted(folders)
+
+
+# Env var carrying the operator's allowed roots for a server process
+# (MCP server, daemon): os.pathsep-separated absolute paths.
+ALLOWED_ROOTS_ENV_VAR = "OPENCOBOT_ALLOWED_ROOTS"
+
+
+def resolve_allowed_roots(explicit=None, cwd=None):
+    """Operator-granted filesystem roots for a server process (R-031).
+
+    Precedence: explicit ``--allowed-root`` values first, else the
+    ``OPENCOBOT_ALLOWED_ROOTS`` env var (``os.pathsep``-separated),
+    else the working directory only. Every root is resolved
+    (symlinks/junctions followed, ``..`` normalised) so the grant
+    names the real directory. The caller — never the model, never
+    a tool-call argument — decides these roots at startup.
+    """
+    roots = []
+    if explicit:
+        roots = [str(p) for p in explicit if str(p)]
+    elif os.environ.get(ALLOWED_ROOTS_ENV_VAR):
+        roots = [p for p in
+                 os.environ[ALLOWED_ROOTS_ENV_VAR].split(os.pathsep) if p]
+    if not roots:
+        roots = [str(Path(cwd or os.getcwd()).expanduser().resolve())]
+    resolved = set()
+    for root in roots:
+        try:
+            resolved.add(str(Path(root).expanduser().resolve()))
+        except (OSError, RuntimeError):
+            resolved.add(str(Path(root).expanduser()))
+    return sorted(resolved)
 
 
 # ---------------------------------------------------------------------------

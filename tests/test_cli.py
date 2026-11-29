@@ -170,6 +170,31 @@ def test_token_issue_prints_token_id_but_no_secret(state_dir):
                            "network", "duration_seconds"}
 
 
+def test_policy_taint_and_untaint_are_human_only(state_dir):
+    """R-020: the human clear path. ``policy taint`` marks a token
+    tainted and ``policy untaint`` clears it, via policyd; the state
+    is checked against the real engine reading the same state dir."""
+    from policy.engine import PolicyEngine
+
+    proc, payload = run_cli_json(
+        state_dir, "token", "issue", "--json",
+        "--folders", "/tmp", "--tools", "list_dir", "--duration", "600")
+    assert proc.returncode == 0
+    token_id = payload["token_id"]
+    engine = PolicyEngine(state_dir)
+    assert engine.is_tainted(token_id) is False
+    proc, payload = run_cli_json(state_dir, "policy", "taint",
+                                 "--token-id", token_id, "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload == {"token_id": token_id, "tainted": True}
+    assert engine.is_tainted(token_id) is True
+    proc, payload = run_cli_json(state_dir, "policy", "untaint",
+                                 "--token-id", token_id, "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert payload == {"token_id": token_id, "tainted": False}
+    assert engine.is_tainted(token_id) is False
+
+
 def test_doctor_exits_zero(state_dir):
     proc = run_cli(state_dir, "doctor")
     assert proc.returncode == 0, proc.stdout + proc.stderr
