@@ -138,7 +138,9 @@ def env(tmp_path, monkeypatch):
 
 
 def _daemon(env, gateway):
-    return Daemon(state_dir=env["state_dir"], gateway=gateway)
+    # R-031: the operator (here, the test) grants the workspace.
+    return Daemon(state_dir=env["state_dir"], gateway=gateway,
+                  allowed_roots=[env["ws"]])
 
 
 def _run_req(daemon, ws, **extra):

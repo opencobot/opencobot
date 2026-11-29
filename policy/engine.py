@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .audit import AuditLog, enforce_state_permissions
+from .protected_paths import is_protected_path
 from .tokens import CapabilityToken
 
 
@@ -361,6 +362,36 @@ class PolicyEngine:
         return self._killed or self._killswitch_path.exists()
 
     # -- the check -----------------------------------------------------
+    def _protected_path_arg(
+        self, token: CapabilityToken | None, args: dict
+    ) -> str | None:
+        """Description of the first protected path arg, or None.
+
+        R-031 / ADR-014: the protected-path deny list
+        (:mod:`policy.protected_paths`) applies regardless of token
+        scope — even a token scoped over the state dir or $HOME cannot
+        touch the audit log, auth tokens, SSH keys, shell rc files or
+        browser profiles. Paths resolve against the token's first
+        scope folder (same rule as :meth:`CapabilityToken.allows_path`)
+        and are then realpath-resolved, so a symlink inside the scope
+        that points at a protected location is still denied.
+        """
+        base = None
+        if token is not None and token.scope_folders:
+            base = token.scope_folders[0]
+        for key, value in (args or {}).items():
+            if key not in PATH_ARG_KEYS:
+                continue
+            candidates = value if isinstance(value, (list, tuple)) else [value]
+            for candidate in candidates:
+                if isinstance(candidate, (str, Path)) and candidate != "":
+                    reason = is_protected_path(
+                        candidate, self.state_dir, base=base
+                    )
+                    if reason is not None:
+                        return f"{key}={candidate}: {reason}"
+        return None
+
     def _path_args_outside_scope(
         self, token: CapabilityToken, args: dict
     ) -> str | None:
@@ -388,8 +419,10 @@ class PolicyEngine:
 
         Rules, in order: kill switch; read-only mode (level 1+ denied);
         token present and unexpired; tool in token; every path-like
-        argument inside token scope; network calls need a token with
-        ``network=True`` (default False — fail closed); tainted
+        argument inside token scope; no path-like argument may name a
+        protected path (R-031 — enforced regardless of token scope,
+        after symlink/junction resolution); network calls need a token
+        with ``network=True`` (default False — fail closed); tainted
         context locks level 3+; levels 3 and 4 need a live approval;
         levels 0-2 are allowed in scope.
 
@@ -416,6 +449,8 @@ class PolicyEngine:
             decision = Decision(False, "tool not allowed by capability token")
         elif self._path_args_outside_scope(token, args) is not None:
             decision = Decision(False, "outside capability token scope")
+        elif (protected := self._protected_path_arg(token, args)) is not None:
+            decision = Decision(False, f"protected path: {protected}")
         elif network_call and not token.network:
             decision = Decision(
                 False, "network access not allowed by capability token"

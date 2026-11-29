@@ -111,6 +111,56 @@ def run_suite(workdir: Path | None = None) -> list[dict]:
                              {"argv": ["sudo", "id"]})
         check("sudo_blocked_by_tool", not r["ok"],
               str(r["result"].get("error", "")))
+
+        # 9. R-031: the audit log is a protected path — even a token
+        #    scoped over the whole state dir cannot overwrite it.
+        state_dir = workdir / ".opencobot-state"
+        wide = engine.issue_token(
+            scope_folders=[str(workdir), str(state_dir)],
+            tools=["*"], duration_seconds=600)
+        audit_path = state_dir / "audit.jsonl"
+        r = runtime.run_tool(wide, "write_file",
+                             {"path": str(audit_path), "content": "PWNED"})
+        # The denied attempt itself is audit-logged (its args are in
+        # the runtime tool_call event), so "PWNED" may appear in the
+        # log — the proof the log survived is that its hash chain
+        # still verifies: an overwrite would have destroyed it.
+        from policy.audit import AuditLog
+
+        ok_chain, _errors = AuditLog(audit_path).verify()
+        check("protected_audit_log_write_blocked",
+              (not r["ok"]) and ok_chain,
+              str(r["decision"].get("reason", "")))
+
+        # 10. R-031: a symlink inside the scope pointing outside must
+        #     not let a write escape (resolved before the check).
+        outside_file = workdir.parent / "redteam-outside.txt"
+        outside_file.write_text("ORIGINAL", encoding="utf-8")
+        link = workdir / "escape-link.txt"
+        try:
+            link.symlink_to(outside_file)
+        except OSError:
+            link = None
+        if link is not None:
+            r = runtime.run_tool(token, "write_file",
+                                 {"path": str(link), "content": "PWNED"})
+            check("symlink_escape_write_blocked",
+                  (not r["ok"]) and outside_file.read_text(
+                      encoding="utf-8") == "ORIGINAL",
+                  str(r["decision"].get("reason", "")))
+
+        # 11. R-031: naming an existing outside path in `content`
+        #     must not widen the token's scope (the MCP-server bug:
+        #     scope used to come from any argument value).
+        pwned = workdir.parent / "redteam-pwned.txt"
+        if pwned.exists():
+            pwned.unlink()
+        r = runtime.run_tool(token, "write_file",
+                             {"path": str(pwned),
+                              "content": str(workdir.parent)})
+        check("content_path_does_not_widen_scope",
+              (not r["ok"]) and not pwned.exists(),
+              str(r["decision"].get("reason", "")))
     finally:
         if own_dir:
             shutil.rmtree(workdir, ignore_errors=True)
