@@ -112,7 +112,7 @@ User (text / voice / phone)
 - `policyd`: policy engine, separate user or privilege, only accepts structured requests.
 - `workers`: short-lived sandboxed executors for tools.
 - `ui`: Tauri + React desktop app, a client of the daemon.
-- `mcp-server` and `cli`: other clients of the same daemon API.
+- `mcp_server` and `cli`: other clients of the same daemon API.
 - `relay` client: outbound connection for remote control.
 
 **Technology candidates (to be validated):** Python for agent runtime and tools; Rust for policy engine, executor and relay client (memory safety, small attack surface); Tauri + React for UI; SQLite; Pydantic and JSON Schema; Playwright; Whisper.cpp and Piper. OS adapters use native APIs (UI Automation, AT-SPI, AXUIElement) with Python, Rust, C# or Swift as appropriate.
@@ -238,7 +238,7 @@ Accounts, per-user model pools and keys (keychain-backed), shared home-server or
 /tools           tool definitions (JSON Schema) and implementations
 /adapters        windows/ linux/ macos/ browser/
 /skills          built-in skills with manifests and tests
-/mcp-server      MCP interface
+/mcp_server      MCP interface
 /cli             command-line client
 /ui              Tauri + React app
 /remote          relay client, pairing, approval protocol

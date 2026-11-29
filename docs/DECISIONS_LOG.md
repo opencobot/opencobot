@@ -27,6 +27,72 @@ Nobody should build against these until they're resolved.
 
 # Current decisions
 
+## ADR-015 — Single `opencobot` package namespace (PROPOSED, DEFERRED)
+
+2026-11-29 · Status: Proposed (deferred — see Consequences)
+Context: `pip install .` installs the project's modules as generic
+top-level packages in site-packages: `core`, `policy`, `tools`,
+`adapters`, `cli`, `ui`, `evals`, `mcp_server`. Those names collide
+with unrelated projects (any other package shipping a `core` or
+`tools` top-level module shadows or is shadowed by ours), and they
+leak the project's internal layout into the installer's namespace.
+The audit found the sharp end of this: `pyproject.toml` `packages`
+listed only core, policy, tools, adapters, adapters.linux,
+adapters.windows, cli, so after `pip install .` both `import ui.web`
+and the MCP server failed — and the hyphenated `mcp-server/`
+directory could not be imported at all. The minimal fix (this PR)
+adds `ui`, `evals` and the renamed `mcp_server` to `packages` and
+declares the `opencobot` / `opencobot-mcp` console scripts, but it
+does NOT fix the collision: the installed names stay generic.
+Decision: PROPOSED, not implemented in this PR — move every module
+under one `opencobot` package namespace, so an install ships exactly
+one top-level name:
+
+    opencobot/
+      __init__.py
+      core/ policy/ tools/ adapters/ cli/ ui/ evals/ mcp_server/
+      ...
+
+i.e. `import opencobot.core.runtime`, `from opencobot.ui.web import
+...`, `python -m opencobot.mcp_server.server`, console scripts
+`opencobot = opencobot.cli.opencobot_cli:main` and
+`opencobot-mcp = opencobot.mcp_server.server:main`. The old top-level
+import paths would stop working at the cutover (a breaking change
+for any out-of-tree script importing `core.*` / `ui.*` directly);
+a one-release shim re-exporting the old names is possible but adds
+exactly the shadowing surface this ADR removes, so the cutover
+should be a clean break, announced in the changelog, not a shim.
+Alternatives: Keep the generic top-level names (rejected as the
+long-term state — the collision risk grows with every new top-level
+module, and a user installing opencobot next to any other project
+with a `tools` or `core` package gets silent import shadowing);
+`src/` layout with the same generic names (rejected — `src/` fixes
+accidental repo-root imports during development, not the installed
+namespace); vendor-prefix each module (`oc_core`, `oc_tools`, ...)
+(rejected — uglier than one namespace and still many top-level
+names).
+Consequences: Migration cost is the reason this is DEFERRED, not
+done in the audit-fix PR. Every in-repo import (`core.*`,
+`policy.*`, `tools.*`, `adapters.*`, `cli.*`, `ui.*`, `evals.*`,
+`mcp_server.*`) moves under `opencobot.` — dozens of files plus
+tests, docs, the VS Code extension's expectations, and any laptop
+scripts that import the modules directly; the test suite must stay
+green through the move, and the Windows laptop verification must be
+re-run after it. The deferred work is a single follow-up PR (or a
+small series: move + import rewrite, then docs/scripts), done when
+a maintainer schedules it — NOT as part of this audit round. Until
+then the generic names remain, and the risk is accepted explicitly:
+a same-named third-party top-level module installed alongside
+opencobot can shadow ours (and vice versa); the mitigation until
+the namespace lands is that opencobot declares no runtime
+dependencies and is normally installed into its own venv
+(`.venv-opencobot`), where the collision surface is just the
+project's own modules. This ADR needs human review at merge time:
+it proposes a breaking import-path change. NOTE on numbering: this
+entry was ADR-014 on the branch, renumbered to ADR-015 before the PR
+opened because PR #70 already holds ADR-014 (separate approver
+credential).
+
 ## ADR-013 — UI-entered cloud API keys stored in a 0600 file under the state dir
 2026-11-29 · Status: Proposed
 Context: The web UI redesign adds cloud models: the user chose BOTH to show configured cloud models AND to add new cloud models from the UI, with key entry. A cloud provider entry in `gateway.json` can name the env var holding its key (`api_key_env`), but the UI runs in a browser on the same machine and the daemon's environment is not the browser's -- there is no env var for the user to set from the UI. So a UI-entered key needs a home on disk that the gateway can read at call time, without weakening the existing rule that keys never live in `gateway.json` (ADR-007: "API keys are never read from the file") and never appear in logs, audit entries, or error messages.
