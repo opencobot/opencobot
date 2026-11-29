@@ -106,7 +106,15 @@ class Finding:
 
 
 def is_allowlisted(rel_path: str) -> bool:
-    """True when a repo-relative path is an allowlisted fixture."""
+    """True when a repo-relative path is an allowlisted fixture.
+
+    The path may arrive with Windows backslashes (``str(Path)`` on
+    Windows) or POSIX forward slashes (``git ls-files`` output, Linux);
+    normalize to forward slashes first so the allowlist matches on
+    both platforms. Without this, the Windows CI run flags the
+    deliberate fake secrets in the allowlisted test files.
+    """
+    rel_path = rel_path.replace("\\", "/")
     if rel_path in ALLOWLISTED_FILES:
         return True
     return any(rel_path.startswith(p) for p in ALLOWLISTED_PREFIXES)
@@ -151,7 +159,8 @@ def scan_file(path: Path, root: Path) -> list[Finding]:
         text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return []
-    rel = str(path.relative_to(root))
+    # POSIX form so finding paths print identically on Linux/Windows.
+    rel = path.relative_to(root).as_posix()
     findings: list[Finding] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         for name, pattern in PATTERNS.items():
@@ -165,7 +174,7 @@ def scan_tree(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     for path in list_files(root):
         try:
-            rel = str(path.relative_to(root))
+            rel = path.relative_to(root).as_posix()
         except ValueError:
             continue
         if is_allowlisted(rel):
