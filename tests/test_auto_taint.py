@@ -319,7 +319,9 @@ def test_mcp_read_file_still_works_while_tainted(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
     (work / "note.txt").write_text("hello", encoding="utf-8")
-    server = module.MCPServer(state)
+    # R-031: the operator grants the work dir; the MCP scope no longer
+    # comes from the call arguments, so the read needs that grant.
+    server = module.MCPServer(state, allowed_roots=[str(work)])
     result, payload = _mcp_call(
         server, "read_file", {"path": str(work / "note.txt")})
     assert result["isError"] is False, result

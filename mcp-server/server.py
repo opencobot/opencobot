@@ -275,12 +275,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenCobot MCP server (stdio JSON-RPC 2.0).")
     parser.add_argument("--state-dir", default=None,
                         help="state directory (default: $OPENCOBOT_STATE or ~/.opencobot)")
-        parser.add_argument("--allowed-root", dest="allowed_roots", action="append",
-                                                        default=None,
-                            help="filesystem root tools may touch (repeatable; "
-                            "default: the working directory only; "
-                        "$OPENCOBOT_ALLOWED_ROOTS also works")
-          parser.add_argument("--no-default-taint", action="store_true",
+    parser.add_argument("--allowed-root", dest="allowed_roots", action="append",
+                        default=None,
+                        help="filesystem root tools may touch (repeatable; "
+                             "default: the working directory only; "
+                             "$OPENCOBOT_ALLOWED_ROOTS also works)")
+    parser.add_argument("--no-default-taint", action="store_true",
                         help="operator opt-out: do NOT mark MCP session tokens "
                              "tainted by default (R-020). Without this flag "
                              "every MCP session is tainted and Level 3+ calls "
@@ -289,7 +289,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     taint_by_default = _mcp_taint_default_from_env() and not args.no_default_taint
-    server = MCPServer(state_dir,allowed_roots=args.allowed_roots,  taint_by_default=taint_by_default)
+    server = MCPServer(state_dir, allowed_roots=args.allowed_roots, taint_by_default=taint_by_default)
     _log(f"started (state dir {state_dir})")
     try:
         for line in sys.stdin:
