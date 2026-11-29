@@ -30,7 +30,9 @@ Start the policy engine and daemon (Unix sockets under `~/.opencobot/`, localhos
 MCP server (stdio, for MCP-compatible clients):
 
 ```bash
-.venv-opencobot/bin/python mcp-server/server.py
+.venv-opencobot/bin/python -m mcp_server.server
+# or, after `pip install .`: opencobot-mcp
+# (the old path `mcp-server/server.py` still works via a compat shim)
 ```
 
 Level 3 tools (for example `run_command`, `delete_to_trash`) need an explicit human approval — use `policy check` / the CLI approval flow; approvals never come from model output. Each approval is bound to one exact call — the same tool, the same permission level and the same arguments (ADR-005) — so an approval for `echo 42` cannot be replayed for a different command. Capability tokens also carry a `network` flag (default off): a network call such as `run_command` with `curl` is denied unless the token was issued with `--network` (ADR-006). `delete_to_trash` never hard-deletes. On a headless server `screenshot` and `list_windows` honestly report "unavailable" instead of faking success. The Windows adapter was a stub in Phase 1 (ADR-001); the real adapter landed in Phase 3 (ADR-008) — mock-verified on Linux, live verification pending on a Windows laptop.

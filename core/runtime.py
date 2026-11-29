@@ -8,7 +8,9 @@ Flow for every tool call (ARCHITECTURE.md section 3):
      authorizes),
   5. execution,
   6. verification against real system state,
-  7. audit logging (best effort; a failed audit never fails the call).
+  7. automatic taint marking when a content-returning tool succeeded
+     (R-020: file/window/CLI output taints the token, locking Level 3+),
+  8. audit logging (best effort; a failed audit never fails the call).
 
 The runtime accepts EITHER a PolicyEngine or a PolicyClient as ``policy``
 (duck-typed) and a registry dict of tools (duck-typed ToolSpec objects or
@@ -27,6 +29,72 @@ from typing import Any
 from .memory import default_state_dir
 
 _REDACT_MARKERS = ("secret", "password", "token", "api_key", "api-key")
+
+# Tools whose successful output is untrusted content entering model
+# context (R-020, SECURITY.md invariant 4). After one of these returns
+# successfully, :meth:`Runtime.run_tool` marks the token tainted, so a
+# later Level 3+ call on the same token is locked by policy rule 8
+# ("tainted context: level 3+ locked") even with a live approval,
+# until a human clears the taint (CLI ``policy untaint``).
+#
+# Covered: file content and listings (read_file, list_dir,
+# search_files, git_status/log/diff), window titles and screen pixels
+# (list_windows, screenshot — titles are untrusted, R-030), and CLI
+# output (run_command stdout — the "untrusted, tainted data" that
+# ``core/cli_providers.py`` used to mention only in a comment).
+#
+# NOT covered, stated plainly: there is no web/email/PDF tool in the
+# registry and no content classifier, so fetched web pages, mail and
+# documents cannot be marked by content — only by the tool that
+# returned them. ``file_info`` / ``file_hash`` return digests and
+# sizes only (no attacker-controlled text), and ``system_info`` /
+# ``list_processes`` / ``process_info`` return local system metadata,
+# so they are not in this set either.
+TAINTING_TOOLS = frozenset({
+    "read_file",
+    "list_dir",
+    "search_files",
+    "git_status",
+    "git_log",
+    "git_diff",
+    "list_windows",
+    "screenshot",
+    "run_command",
+})
+
+
+def _token_id(token: Any) -> str | None:
+    """The token id of a CapabilityToken-like object or a dict token."""
+    if token is None:
+        return None
+    if isinstance(token, dict):
+        value = token.get("token_id")
+        return str(value) if value else None
+    value = getattr(token, "token_id", None)
+    return str(value) if value else None
+
+
+def mark_token_tainted(policy: Any, token_id: str | None) -> bool:
+    """Mark ``token_id`` tainted through ``policy`` (duck-typed).
+
+    Accepts a ``PolicyEngine`` (``mark_tainted``) or a ``PolicyClient``
+    (``taint``). Returns True when a marking method was called without
+    raising, False when the policy object offers no marking method or
+    the call failed. Never raises: callers decide whether a failure
+    is best-effort (runtime: the tool already ran) or fail-closed
+    (MCP server: the session must not start unmarked).
+    """
+    if not token_id:
+        return False
+    for method_name in ("mark_tainted", "taint"):
+        method = getattr(policy, method_name, None)
+        if callable(method):
+            try:
+                method(token_id)
+            except Exception:
+                return False
+            return True
+    return False
 
 _JSON_TYPE_CHECKS = {
     "string": lambda v: isinstance(v, str),
@@ -565,6 +633,7 @@ class Runtime:
         evidence = ""
         ok = False
         verified = False
+        auto_tainted = False
         audit_error: str | None = None
 
         def finish() -> dict:
@@ -577,6 +646,9 @@ class Runtime:
                 "ok": ok,
                 "verified": verified,
                 "evidence": evidence,
+                # True when this call's successful output marked the
+                # token tainted (R-020); False otherwise.
+                "auto_tainted": auto_tainted,
             }
             audit_error = self._audit(event)
             out = {
@@ -681,4 +753,17 @@ class Runtime:
             # reported the decision reason "allowed" instead.)
             verified, evidence = False, result.get("error") or "execution reported failure"
         ok = exec_ok and verified
+        # (g) Automatic taint marking (R-020): a successful call to a
+        # content-returning tool brought untrusted content into the
+        # model's context, so the token is tainted now. Marking is
+        # best-effort and never fails the call — the content was
+        # already returned — but a failed mark is recorded in the
+        # audit event (auto_tainted stays False). Marking on
+        # execution success only: a failed call returned no content.
+        # Marking is deliberately NOT done for the policy-denied,
+        # unknown-tool or invalid-args paths above, which return
+        # before any tool runs.
+        if exec_ok and tool_name in TAINTING_TOOLS:
+            auto_tainted = mark_token_tainted(
+                self.policy, _token_id(token))
         return finish()
