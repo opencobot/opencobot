@@ -798,6 +798,8 @@ def test_gateway_orchestrator_rejected_config_untouched(
 # -- gateway providers (cloud add flow) ---------------------------------------
 
 def test_gateway_provider_add_stores_key_0600(server, tmp_path, monkeypatch):
+    # ADR-013 opt-in on: this test exercises the opted-in key-entry flow.
+    monkeypatch.setenv("OPENCOBOT_ALLOW_UI_KEY_STORAGE", "1")
     gw_path = _gateway_tmp(monkeypatch, tmp_path)
     key = "sk-test-KEY-9f8e7d6c5b4a"
     status, body = fetch_auth(server, "/api/gateway/providers",
