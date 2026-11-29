@@ -114,7 +114,9 @@ def daemon(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENCOBOT_GATEWAY_CONFIG", str(gw_config))
     monkeypatch.setattr(Daemon, "_policy_client",
                         lambda self: _AllowPolicy())
-    d = Daemon(state_dir=state_dir, gateway=_FakeGateway())
+    # R-031: the operator (here, the test) grants the workspace.
+    d = Daemon(state_dir=state_dir, gateway=_FakeGateway(),
+               allowed_roots=[ws])
     return d, ws
 
 

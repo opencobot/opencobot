@@ -385,8 +385,15 @@ def cmd_daemon_start(args):
     log_path = state_dir / "daemon.log"
     log_fh = open(log_path, "ab")
     try:
+        # R-031: the daemon's allowed roots are the operator's grant.
+        # Default is the daemon's working directory; pass
+        # --allowed-root (repeatable) to serve other workspaces.
+        daemon_argv = [sys.executable, "-m", "core.daemon",
+                       "--state-dir", str(state_dir)]
+        for root in (getattr(args, "allowed_roots", None) or []):
+            daemon_argv += ["--allowed-root", root]
         proc = subprocess.Popen(
-            [sys.executable, "-m", "core.daemon", "--state-dir", str(state_dir)],
+            daemon_argv,
             stdin=subprocess.DEVNULL, stdout=log_fh, stderr=log_fh,
             start_new_session=True, close_fds=True)
     finally:
@@ -643,6 +650,63 @@ def cmd_policy_approve(args):
     _emit(payload, args.json,
           [f"approved {args.tool} (level {level}) for token {token_id} "
            f"(approval {payload['approval_id']}) until {payload['expiry']}"])
+    return 0
+
+
+def cmd_policy_taint(args):
+    """Human-only: mark a token's context tainted (R-020).
+
+    Use this after pasting or reading untrusted content outside a
+    tool call — e.g. content the operator read by hand. Model-path
+    code never calls this; automatic marking lives in the runtime.
+    """
+    state_dir = _state_dir(args)
+    try:
+        client = _require_policyd(state_dir)
+    except PolicyUnavailable as exc:
+        _err(str(exc))
+        return 2
+    try:
+        tainted = client.taint(args.token_id)
+    except Exception as exc:
+        _err(f"taint failed: {exc}")
+        return 1
+    payload = {"token_id": args.token_id, "tainted": bool(tainted)}
+    _emit(payload, args.json,
+          [f"token {args.token_id} is now tainted — Level 3+ locked"])
+    return 0
+
+
+def cmd_policy_untaint(args):
+    """Human-only: clear the taint flag for a token (R-020).
+
+    This is the ONLY human-facing way to lift the Level 3+ lockout
+    after automatic taint marking (the other is the operator's
+    --no-default-taint startup choice for MCP sessions). No
+    model-path code ever calls this: ``clear_taint`` / ``untaint``
+    appear in no runtime, daemon, orchestrator, gateway or MCP file
+    (guarded by tests/test_auto_taint.py).
+
+    Residual, stated plainly: the policyd ``untaint`` op is
+    reachable by anyone holding ``policyd.auth`` (which includes
+    the daemon and the MCP server) — the separate approver
+    credential that would close this is only a Proposed ADR (PR
+    #70, not implemented). See docs/threat-model.md §4.1.
+    """
+    state_dir = _state_dir(args)
+    try:
+        client = _require_policyd(state_dir)
+    except PolicyUnavailable as exc:
+        _err(str(exc))
+        return 2
+    try:
+        tainted = client.untaint(args.token_id)
+    except Exception as exc:
+        _err(f"untaint failed: {exc}")
+        return 1
+    payload = {"token_id": args.token_id, "tainted": bool(tainted)}
+    _emit(payload, args.json,
+          [f"token {args.token_id} taint cleared — Level 3+ lock lifted"])
     return 0
 
 
@@ -1202,6 +1266,7 @@ def build_parser():
     # daemon
     p_daemon = sub.add_parser("daemon", help="manage the local daemon")
     daemon_sub = p_daemon.add_subparsers(dest="daemon_command", required=True)
+    daemon_parsers = {}
     for name, func, help_text in (
             ("start", cmd_daemon_start, "start the daemon (detached)"),
             ("stop", cmd_daemon_stop, "stop the daemon"),
@@ -1209,6 +1274,13 @@ def build_parser():
         p = daemon_sub.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         p.set_defaults(func=func)
+        daemon_parsers[name] = p
+    # R-031: the daemon serves only tokens scoped inside its allowed
+    # roots (default: its working directory). Grant more roots here.
+    daemon_parsers["start"].add_argument(
+        "--allowed-root", dest="allowed_roots", action="append", default=None,
+        help="filesystem root the daemon may serve tool calls for "
+             "(repeatable; default: the working directory only)")
 
     # policy
     p_policy = sub.add_parser("policy", help="query the policy engine")
@@ -1234,6 +1306,14 @@ def build_parser():
                            help="approval lifetime in seconds (default 600)")
     p_approve.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_approve.set_defaults(func=cmd_policy_approve)
+    p_taint = policy_sub.add_parser("taint", help="human-only: mark a token's context tainted (locks Level 3+)")
+    p_taint.add_argument("--token-id", required=True, help="capability token id to mark tainted")
+    p_taint.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_taint.set_defaults(func=cmd_policy_taint)
+    p_untaint = policy_sub.add_parser("untaint", help="human-only: clear the taint flag for a token (lifts the Level 3+ lock)")
+    p_untaint.add_argument("--token-id", required=True, help="capability token id to clear taint for")
+    p_untaint.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_untaint.set_defaults(func=cmd_policy_untaint)
 
     # token
     p_token = sub.add_parser("token", help="capability tokens")

@@ -28,6 +28,9 @@ named environment variable at call time only, and attached by the gateway.
 When the env var is unset, the gateway falls back to a UI-entered key
 file under the state dir (``core.key_store.read_key``, ADR-013) -- env
 takes precedence, and the key never comes from ``gateway.json``.
+That file fallback is gated on the ADR-013 opt-in
+(``OPENCOBOT_ALLOW_UI_KEY_STORAGE``), off by default: while it is
+off, a key file on disk is not read.
 No network is used in tests -- pass a ``transport`` callable instead.
 """
 
@@ -43,7 +46,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from .key_store import read_key
+from .key_store import read_key, ui_key_storage_opted_in
 from .memory import default_state_dir
 from .usage import UsageStore
 
@@ -922,13 +925,19 @@ class Gateway:
             # unset or empty does the gateway fall back to the
             # UI-entered key file for this provider (ADR-013,
             # ``core.key_store.read_key`` -- fail closed, returns None
-            # when no key is stored). With neither, the request goes
+            # when no key is stored). The file fallback is itself
+            # gated on the ADR-013 opt-in
+            # (``OPENCOBOT_ALLOW_UI_KEY_STORAGE``): while the opt-in
+            # is off, a key file on disk is NOT read -- fail closed --
+            # because ADR-013 is still Proposed and contradicts
+            # SECURITY.md invariant 6 (secrets only in the OS
+            # keychain). With neither, the request goes
             # out WITHOUT a key and fails gracefully downstream --
             # "configured but no key" is never a crash here. The key
             # itself is never logged: this module has no logging, and
             # headers are only handed to the transport / urllib call.
             api_key = os.environ.get(config.api_key_env)
-            if not api_key:
+            if not api_key and ui_key_storage_opted_in():
                 try:
                     api_key = read_key(self.state_dir, config.name)
                 except Exception:

@@ -244,6 +244,8 @@ def test_file_key_used_when_env_unset(monkeypatch, tmp_path):
         seen.update(headers)
         return {"text": "ok"}
 
+    # ADR-013 opt-in on: this test exercises the opted-in file fallback.
+    monkeypatch.setenv("OPENCOBOT_ALLOW_UI_KEY_STORAGE", "1")
     store_key(tmp_path, "cloud-x", FILE_KEY)
     monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
     gw = _cloud_gateway(tmp_path, transport)
@@ -259,6 +261,8 @@ def test_env_key_takes_precedence_over_file_key(monkeypatch, tmp_path):
         seen.update(headers)
         return {"text": "ok"}
 
+    # ADR-013 opt-in on: the file fallback is live, env must still win.
+    monkeypatch.setenv("OPENCOBOT_ALLOW_UI_KEY_STORAGE", "1")
     store_key(tmp_path, "cloud-x", FILE_KEY)
     monkeypatch.setenv("OPENCOBOT_TEST_CLOUD_KEY", ENV_KEY)
     gw = _cloud_gateway(tmp_path, transport)
@@ -316,6 +320,8 @@ def test_file_key_never_appears_in_logs_or_errors(monkeypatch, tmp_path, caplog)
     def transport(config, payload, headers):
         raise RuntimeError("provider boom")
 
+    # ADR-013 opt-in on: the file fallback is live, so the key is in play.
+    monkeypatch.setenv("OPENCOBOT_ALLOW_UI_KEY_STORAGE", "1")
     store_key(tmp_path, "cloud-x", FILE_KEY)
     monkeypatch.delenv("OPENCOBOT_TEST_CLOUD_KEY", raising=False)
     gw = _cloud_gateway(tmp_path, transport)

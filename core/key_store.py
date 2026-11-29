@@ -6,6 +6,14 @@ gateway reads it only when the provider's named environment variable
 is unset (env takes precedence); the file is the only place a key is
 ever read from -- never ``gateway.json``, never any other path.
 
+Opt-in (audit PR3): ADR-013 is still Proposed and contradicts
+SECURITY.md invariant 6 (secrets only in the OS keychain), so this
+file-backed flow is OFF by default. ``ui_key_storage_opted_in()``
+reads ``OPENCOBOT_ALLOW_UI_KEY_STORAGE``; the UI backend and the
+gateway check it before storing or reading a key file. The
+``store_key``/``read_key`` primitives here do not check it -- they
+are storage, not policy.
+
 Security notes: this module is stdlib-only and imports nothing from
 ``core.model_gateway`` (no import cycles). It never logs anything --
 there is no logging call in this module at all -- so a key value can
@@ -22,9 +30,31 @@ import stat
 import tempfile
 from pathlib import Path
 
-__all__ = ["store_key", "read_key", "key_exists"]
+__all__ = ["store_key", "read_key", "key_exists",
+           "ui_key_storage_opted_in", "UI_KEY_STORAGE_OPT_IN_ENV"]
 
 _SECRETS_DIRNAME = "secrets"
+
+# Explicit opt-in for the UI key-entry flow (ADR-013, audit PR3).
+# ADR-013 is still Proposed and contradicts SECURITY.md invariant 6
+# (secrets live only in the OS keychain), so storing a UI-entered key
+# in a 0600 file under the state dir is OFF by default until the
+# maintainer accepts the design. Set this env var to "1" (or
+# "true"/"yes"/"on") on the daemon/UI process to opt in. Both the UI
+# backend (``ui.web.WebUIBackend.add_provider``) and the gateway
+# fallback (``core.model_gateway.Gateway._headers``) check it, so a
+# key is neither stored nor read while the opt-in is off -- fail
+# closed. The low-level ``store_key``/``read_key`` primitives below
+# do NOT check it: they are storage, not policy; callers that accept
+# keys from the UI or the network must check first.
+UI_KEY_STORAGE_OPT_IN_ENV = "OPENCOBOT_ALLOW_UI_KEY_STORAGE"
+_OPT_IN_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def ui_key_storage_opted_in() -> bool:
+    """True only when the operator explicitly opted into file key storage."""
+    return os.environ.get(UI_KEY_STORAGE_OPT_IN_ENV, "").strip().lower() \
+        in _OPT_IN_VALUES
 
 # Characters allowed in a provider name once it becomes a filename.
 # Everything else is stripped; a path separator can therefore never

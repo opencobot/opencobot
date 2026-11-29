@@ -19,6 +19,15 @@ JSON-lines protocol is shared with policyd via :mod:`core.transport`.
 
 Run: ``python -m core.daemon --state-dir DIR`` (or ``python -m core``).
 
+Allowed roots (R-031 / ADR-014): the daemon only serves tool calls
+whose capability token is scoped inside the operator-granted roots
+(``--allowed-root`` / ``OPENCOBOT_ALLOWED_ROOTS``, default: the
+working directory only). A client token scoped outside those roots
+is refused before policyd is even consulted — a client cannot grant
+itself a wider scope than the operator gave the daemon at startup.
+Restart the daemon with ``--allowed-root <workspace>`` (or set the
+env var) to serve another workspace.
+
 Ops (every request: ``{"auth": <daemon token>, "op": ...}``):
 ``status``, ``readonly_get``/``readonly_set``, ``list_tools``,
 ``run_tool`` (policy-gated, needs policyd), ``kill``/``unkill``,
@@ -57,6 +66,35 @@ from .transport import (
     is_windows,
     send_message,
 )
+from cli._compat import resolve_allowed_roots  # noqa: E402  (stdlib-only module)
+
+
+def _token_scope_folders(token: Any) -> list[str]:
+    """Scope folders carried by a client-supplied token (dict or object)."""
+    folders: Any = None
+    if isinstance(token, dict):
+        for key in ("scope_folders", "folders", "allowed_roots",
+                    "allowed_folders", "scope", "roots"):
+            value = token.get(key)
+            if isinstance(value, (list, tuple)):
+                folders = value
+                break
+            if isinstance(value, (str, Path)):
+                folders = [value]
+                break
+    else:
+        for key in ("scope_folders", "folders", "allowed_roots",
+                    "allowed_folders", "scope", "roots"):
+            value = getattr(token, key, None)
+            if isinstance(value, (list, tuple)):
+                folders = value
+                break
+            if isinstance(value, (str, Path)):
+                folders = [value]
+                break
+    if not folders:
+        return []
+    return [str(f) for f in folders if isinstance(f, (str, Path)) and str(f)]
 
 
 def _load_registry() -> dict:
@@ -194,9 +232,14 @@ class Daemon:
         state_dir: str | Path | None = None,
         registry: dict | None = None,
         gateway: Gateway | None = None,
+        allowed_roots: list[str | Path] | None = None,
     ):
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        # R-031: the operator's grant, fixed at startup — default is
+        # the working directory only. Client tokens scoped outside
+        # these roots are refused (see _token_within_allowed_roots).
+        self.allowed_roots = resolve_allowed_roots(allowed_roots)
         self.sock_path = self.state_dir / "daemon.sock"
         # Windows address (unused on POSIX; the live transport there is
         # the socket above). Kept as the pipe path so callers can tell
@@ -274,6 +317,29 @@ class Daemon:
             except Exception:
                 return False
         return False
+
+    # -- allowed roots (R-031 / ADR-014) --------------------------------
+    def _token_within_allowed_roots(self, token: Any) -> str | None:
+        """First token scope folder outside the allowed roots, or None.
+
+        The daemon serves only tokens whose whole scope fits inside
+        the operator-granted roots it was started with. A token with
+        no scope folders carries no filesystem access, so there is
+        nothing to refuse here (the policy check denies its path
+        calls anyway). Scope folders are resolved before comparison,
+        so a symlinked scope cannot smuggle in an outside directory.
+        """
+        for folder in _token_scope_folders(token):
+            try:
+                resolved = Path(folder).expanduser().resolve()
+            except (OSError, RuntimeError):
+                return folder
+            if not any(
+                resolved == Path(root) or resolved.is_relative_to(root)
+                for root in (Path(r) for r in self.allowed_roots)
+            ):
+                return folder
+        return None
 
     # -- read-only mode (Phase 2) ----------------------------------------
     def _readonly_env_override(self) -> bool | None:
@@ -406,6 +472,23 @@ class Daemon:
         if op == "list_tools":
             return {"ok": True, "tools": Runtime(self.state_dir, None, self.registry).list_tools()}
         if op == "run_tool":
+            # R-031: refuse a client token scoped outside the daemon's
+            # operator-granted roots before policyd is even consulted.
+            outside = self._token_within_allowed_roots(request.get("token"))
+            if outside is not None:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "decision": {
+                        "allowed": False,
+                        "reason": "token scope outside daemon allowed roots: "
+                                  f"{outside} (restart the daemon with "
+                                  "--allowed-root to grant it)",
+                        "needs_approval": False,
+                    },
+                    "result": {},
+                    "evidence": "",
+                }
             if not self._policyd_reachable():
                 return {
                     "ok": False,
@@ -465,6 +548,14 @@ class Daemon:
             if sensitivity not in ("public", "personal", "secret"):
                 return {"ok": False,
                         "error": "sensitivity must be public/personal/secret"}
+            # R-031: same operator-grant check as run_tool — the
+            # orchestrator runs tools with this token too.
+            outside = self._token_within_allowed_roots(request.get("token"))
+            if outside is not None:
+                return {"ok": False,
+                        "error": "token scope outside daemon allowed roots: "
+                                 f"{outside} (restart the daemon with "
+                                 "--allowed-root to grant it)"}
             if not self._policyd_reachable():
                 return {"ok": False, "error": "policyd unavailable"}
             try:
@@ -507,6 +598,14 @@ class Daemon:
                     and sensitivity not in ("public", "personal", "secret")):
                 return {"ok": False,
                         "error": "sensitivity must be public/personal/secret"}
+            # R-031: same operator-grant check as run_tool — the retry
+            # runs tools with this token too.
+            outside = self._token_within_allowed_roots(request.get("token"))
+            if outside is not None:
+                return {"ok": False,
+                        "error": "token scope outside daemon allowed roots: "
+                                 f"{outside} (restart the daemon with "
+                                 "--allowed-root to grant it)"}
             if not self._policyd_reachable():
                 return {"ok": False, "error": "policyd unavailable"}
             try:
@@ -632,8 +731,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="State directory (default: $OPENCOBOT_STATE or ~/.opencobot)",
     )
+    parser.add_argument(
+        "--allowed-root",
+        dest="allowed_roots",
+        action="append",
+        default=None,
+        help="Filesystem root the daemon may serve tool calls for "
+             "(repeatable; default: the working directory only; "
+             "$OPENCOBOT_ALLOWED_ROOTS also works)",
+    )
     args = parser.parse_args(argv)
-    daemon = Daemon(state_dir=args.state_dir)
+    daemon = Daemon(state_dir=args.state_dir,
+                    allowed_roots=args.allowed_roots)
 
     def _on_signal(signum, frame):  # noqa: ARG001
         daemon.stop()

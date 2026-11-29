@@ -36,10 +36,32 @@ Unknown methods return JSON-RPC error `-32601`; malformed JSON returns
 ## How `tools/call` works
 
 Each call issues a short-lived (600s) capability token scoped to the
-working directory (plus any paths named in `arguments`), for that one
-tool only, then runs it through the runtime with the policy engine.
-Level 3+ tools need an explicit approval; without one the call returns
+operator-granted allowed roots (see below), for that one tool only,
+then runs it through the runtime with the policy engine. Every MCP session is tainted by default (R-020): the token is marked tainted before the tool runs, so Level 3+ calls are locked by the taint lock ("tainted context: level 3+ locked") even with a live approval, until a human clears the taint. The default is operator-only — start with ``--no-default-taint`` or set `OPENCOBOT_MCP_TAINT_DEFAULT=0` to opt out; the MCP client and the model cannot change it. Level 3+
+tools need an explicit approval; without one the call returns
 `isError: true` with a `needs approval` message and nothing executes.
+
+## Allowed roots (operator grant, R-031)
+
+The token scope comes only from the operator, never from the call
+arguments: `--allowed-root <dir>` (repeatable) or the
+`OPENCOBOT_ALLOWED_ROOTS` env var (`os.pathsep`-separated); default
+is the working directory only. A path — or a path-shaped string such
+as `content` — named in `arguments` is data, not a grant, and never
+widens the token. (An earlier version scoped the token to the cwd
+plus any existing path in the arguments, which let a model widen its
+own scope to any existing path, including the state dir / audit log.
+Fixed in audit PR1; see `docs/DECISIONS_LOG.md` ADR-014.)
+
+```bash
+python mcp-server/server.py --state-dir ~/.opencobot \
+  --allowed-root ~/work --allowed-root /tmp/shared
+```
+
+On top of scope, the policy engine enforces a protected-path deny
+list regardless of token scope (state dir, `~/.ssh`, `~/.gnupg`,
+shell rc files, startup locations, browser profiles) — see
+`docs/permission-spec.md` §11.
 
 > **Standalone-mode note:** this server uses the policy engine
 > in-process (`policy.engine.PolicyEngine`), backed by the shared
@@ -87,5 +109,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_dir","arguments":{"path":"/tmp"}}}' \
-  | python -m mcp_server.server --state-dir /tmp/oc-test-state
+  | python -m mcp_server.server --state-dir /tmp/oc-test-state --allowed-root /tmp
 ```
+(`--allowed-root /tmp` grants the listing: without it the default
+grant is the working directory only and `/tmp` is denied — R-031.)
