@@ -16,7 +16,7 @@ Status: Draft v0.1. Phase 1 (Linux MVP) is merged per ADR-001 (Linux-first; the 
 | `policyd` | Policy engine: permissions, capability tokens, taint tracking, approvals, audit log | High, minimal privileges, separate user where possible |
 | `workers` | Short-lived sandboxed executors that run individual tools | Low |
 | `ui` | Tauri + React desktop app (client of the daemon) | Medium |
-| `mcp-server`, `cli` | Other clients of the same daemon API | Medium |
+| `mcp_server`, `cli` | Other clients of the same daemon API | Medium |
 | `relay client` | Outbound connection for phone remote control | Medium |
 
 The model process and `daemon` cannot write to policy files, approvals or audit logs. Approvals come only from the UI or the paired phone, never from model output.
@@ -142,7 +142,7 @@ Python for agent runtime and tools; Rust for policy engine, executor and relay c
 /tools       tool definitions (JSON Schema) and implementations
 /adapters    windows/ linux/ macos/ browser/
 /skills      built-in skills with manifests and tests
-/mcp-server  MCP interface
+/mcp_server  MCP interface
 /cli         command-line client
 /ui          Tauri + React app
 /remote      relay client, pairing, approval protocol

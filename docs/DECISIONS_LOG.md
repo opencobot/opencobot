@@ -39,6 +39,71 @@ Migration / backward compatibility: WHILE THIS ADR IS PROPOSED, NOTHING CHANGES 
 Open questions for the maintainer: (1) Credential lifetime / rotation policy — single long-lived token rotated manually (v1, as proposed) or a short-lived approver credential re-issued per login session / per daemon start? Short-lived narrows the theft window but means the web UI must re-derive it per session and the CLI must fetch it per invocation; the proposal picks long-lived + manual rotation as the simple v1. (2) Is the web UI session alone sufficient approver proof, or is a second factor needed? Today the session proves "someone holding the daemon token logged in from this browser on this machine" (loopback-only, Origin-checked, rate-limited). For Level 4, should approval additionally require re-entering the daemon token / a PIN / a per-approval confirmation distinct from the inbox click? (3) Windows storage choice — file-with-ACL (1), DPAPI (2), or Credential Manager (3) above — and whether the Linux file store should migrate to the OS keychain (libsecret / Secret Service) in the same step or later. (4) Should `kill`/`unkill` and `readonly`-set also require the approver credential? They are human-control ops reachable today with `policyd.auth` via the daemon's forwarding; moving them would break the daemon's kill-switch path until the daemon is taught to present the approver credential, which it must not hold — so this likely needs a separate design (e.g. the web UI/CLI calling policyd directly for those ops, as the web UI already does for approvals). (5) Warn-mode duration — one release, or a time-boxed flag? And (6) the exact daemon-class `issue_token` bounds — scope cap, duration cap, tools cap — against the operator-grant design (audit PR1), which this ADR depends on but does not define.
 Status: Proposed. NO CODE IN THIS PR — this entry is the whole proposal. Implementation waits for the maintainer to mark it Accepted; until then, `policyd.auth` remains the only credential and nothing in the system changes. Human review is mandatory before implementation (AGENTS.md §2 rule 4: touches `/policy`, approvals, secrets).
 
+## ADR-015 — Single `opencobot` package namespace (PROPOSED, DEFERRED)
+
+2026-11-29 · Status: Proposed (deferred — see Consequences)
+Context: `pip install .` installs the project's modules as generic
+top-level packages in site-packages: `core`, `policy`, `tools`,
+`adapters`, `cli`, `ui`, `evals`, `mcp_server`. Those names collide
+with unrelated projects (any other package shipping a `core` or
+`tools` top-level module shadows or is shadowed by ours), and they
+leak the project's internal layout into the installer's namespace.
+The audit found the sharp end of this: `pyproject.toml` `packages`
+listed only core, policy, tools, adapters, adapters.linux,
+adapters.windows, cli, so after `pip install .` both `import ui.web`
+and the MCP server failed — and the hyphenated `mcp-server/`
+directory could not be imported at all. The minimal fix (this PR)
+adds `ui`, `evals` and the renamed `mcp_server` to `packages` and
+declares the `opencobot` / `opencobot-mcp` console scripts, but it
+does NOT fix the collision: the installed names stay generic.
+Decision: PROPOSED, not implemented in this PR — move every module
+under one `opencobot` package namespace, so an install ships exactly
+one top-level name:
+
+    opencobot/
+      __init__.py
+      core/ policy/ tools/ adapters/ cli/ ui/ evals/ mcp_server/
+      ...
+
+i.e. `import opencobot.core.runtime`, `from opencobot.ui.web import
+...`, `python -m opencobot.mcp_server.server`, console scripts
+`opencobot = opencobot.cli.opencobot_cli:main` and
+`opencobot-mcp = opencobot.mcp_server.server:main`. The old top-level
+import paths would stop working at the cutover (a breaking change
+for any out-of-tree script importing `core.*` / `ui.*` directly);
+a one-release shim re-exporting the old names is possible but adds
+exactly the shadowing surface this ADR removes, so the cutover
+should be a clean break, announced in the changelog, not a shim.
+Alternatives: Keep the generic top-level names (rejected as the
+long-term state — the collision risk grows with every new top-level
+module, and a user installing opencobot next to any other project
+with a `tools` or `core` package gets silent import shadowing);
+`src/` layout with the same generic names (rejected — `src/` fixes
+accidental repo-root imports during development, not the installed
+namespace); vendor-prefix each module (`oc_core`, `oc_tools`, ...)
+(rejected — uglier than one namespace and still many top-level
+names).
+Consequences: Migration cost is the reason this is DEFERRED, not
+done in the audit-fix PR. Every in-repo import (`core.*`,
+`policy.*`, `tools.*`, `adapters.*`, `cli.*`, `ui.*`, `evals.*`,
+`mcp_server.*`) moves under `opencobot.` — dozens of files plus
+tests, docs, the VS Code extension's expectations, and any laptop
+scripts that import the modules directly; the test suite must stay
+green through the move, and the Windows laptop verification must be
+re-run after it. The deferred work is a single follow-up PR (or a
+small series: move + import rewrite, then docs/scripts), done when
+a maintainer schedules it — NOT as part of this audit round. Until
+then the generic names remain, and the risk is accepted explicitly:
+a same-named third-party top-level module installed alongside
+opencobot can shadow ours (and vice versa); the mitigation until
+the namespace lands is that opencobot declares no runtime
+dependencies and is normally installed into its own venv
+(`.venv-opencobot`), where the collision surface is just the
+project's own modules. This ADR needs human review at merge time:
+it proposes a breaking import-path change. NOTE on numbering: this
+entry was ADR-014 on the branch, renumbered to ADR-015 before the PR
+opened because PR #70 already holds ADR-014 (separate approver
+credential).
 ## ADR-014 — Operator-grant token scope + policy-level protected-path deny list (R-031)
 2026-11-29 · Status: Proposed (needs human review — touches /policy, secrets, shell)
 Context: The MCP server minted its per-call token with `cli/_compat.py:token_scope_folders(arguments)`, which adds every existing path found in ANY argument value — including `content` — to the token scope. A model (or injected content) could therefore widen its own scope to any existing path it named: `write_file {"path": "<outside>/pwned.txt", "content": "<outside>"}` wrote outside the workdir, and `write_file` to `<state-dir>/audit.jsonl` overwrote the audit log (content named the state dir, so the whole state dir entered scope). The scope came from the caller, not the operator — a direct violation of SECURITY.md invariant 3 ("every tool call is checked against a short-lived, scoped capability token") in spirit: the token was scoped by the party being checked. The same shape existed wherever a server minted tokens from arguments; the daemon additionally served any client-supplied token without checking whether its scope fit what the operator granted the daemon.

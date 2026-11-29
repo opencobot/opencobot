@@ -1,4 +1,4 @@
-# mcp-server/ — OpenCobot MCP server
+# mcp_server/ — OpenCobot MCP server
 
 MCP (Model Context Protocol) interface. Exposes OpenCobot tools to
 MCP-compatible clients. See [ARCHITECTURE.md §2](../ARCHITECTURE.md).
@@ -6,13 +6,16 @@ MCP-compatible clients. See [ARCHITECTURE.md §2](../ARCHITECTURE.md).
 ## Run
 
 Stdio transport, JSON-RPC 2.0, line-delimited JSON (a JSON array on one
-line is treated as a batch). The directory name is hyphenated, so this
-is a script, not a package — run it directly:
+line is treated as a batch). Run it as a module, or via the
+``opencobot-mcp`` console script after ``pip install .``:
 
 ```bash
-python mcp-server/server.py --state-dir ~/.opencobot
+python -m mcp_server.server --state-dir ~/.opencobot
 # state dir default: $OPENCOBOT_STATE or ~/.opencobot
 ```
+
+The old path ``mcp-server/server.py`` still works via a thin
+compatibility shim that imports this package.
 
 Nothing is printed to stdout except JSON-RPC responses; diagnostics go
 to stderr.
@@ -74,25 +77,28 @@ shell rc files, startup locations, browser profiles) — see
 ## Example client config
 
 Claude Desktop (`claude_desktop_config.json` — adjust the paths to
-your checkout):
+your checkout). After `pip install .`, use the console script:
 
 ```json
 {
   "mcpServers": {
     "opencobot": {
-      "command": "/usr/bin/python3",
-      "args": ["/home/you/opencobot/mcp-server/server.py",
-               "--state-dir", "/home/you/.opencobot"],
+      "command": "opencobot-mcp",
+      "args": ["--state-dir", "/home/you/.opencobot"],
       "env": {}
     }
   }
 }
 ```
 
+From a checkout without installing, run `python -m mcp_server.server`
+from the repo root instead (or the compat shim
+`mcp-server/server.py`).
+
 MCP Inspector:
 
 ```bash
-npx @modelcontextprotocol/inspector python3 mcp-server/server.py --state-dir ~/.opencobot
+npx @modelcontextprotocol/inspector python3 -m mcp_server.server --state-dir ~/.opencobot
 ```
 
 ## Smoke test (manual)
@@ -103,7 +109,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_dir","arguments":{"path":"/tmp"}}}' \
-  | python mcp-server/server.py --state-dir /tmp/oc-test-state --allowed-root /tmp
+  | python -m mcp_server.server --state-dir /tmp/oc-test-state --allowed-root /tmp
 ```
 (`--allowed-root /tmp` grants the listing: without it the default
 grant is the working directory only and `/tmp` is denied — R-031.)

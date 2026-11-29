@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SERVER = [sys.executable, "mcp-server/server.py"]
+SERVER = [sys.executable, "mcp_server/server.py"]
 
 
 class MCPClient:
