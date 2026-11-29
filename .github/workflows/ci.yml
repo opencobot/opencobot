@@ -3,16 +3,43 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions:
+  contents: read
 jobs:
   test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q
+      - run: python -m evals.check_status
+      - run: python -m evals.scan_secrets
+  # Packaging job (audit PR5): build the wheel, install it into a
+  # clean venv, and prove the installed package works — `opencobot
+  # --help`, `import ui.web`, and an MCP `initialize` round-trip.
+  # Stdlib/pip only; no third-party actions. If this job fails, do
+  # not skip the failing check — remove the job and open an issue.
+  test-packaging:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - run: python -m pytest -q
+      - run: python -m pip wheel --no-deps -w dist .
+      - run: python -m venv /tmp/pkg-venv
+      - run: /tmp/pkg-venv/bin/python -m pip install dist/*.whl
+      - run: /tmp/pkg-venv/bin/opencobot --help
+      - run: /tmp/pkg-venv/bin/python -c "import ui.web, evals.record_run, mcp_server.server"
+      - run: >-
+          printf '%s\n'
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+          '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+          | /tmp/pkg-venv/bin/opencobot-mcp --state-dir /tmp/oc-pkg-state
+          | grep -q '"serverInfo": {"name": "opencobot"'
   # Windows job, scoped to the mock-based Windows test files only.
   # The full suite has Linux-only failures on Windows (~35: POSIX
   # perms, symlinks, /proc, Unix sockets), so it must NOT run here.
@@ -22,8 +49,8 @@ jobs:
   test-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
@@ -39,3 +66,4 @@ jobs:
           tests/test_cli_providers.py
           tests/test_r010_r013.py
           tests/test_gateway2.py
+      - run: python -m evals.scan_secrets
