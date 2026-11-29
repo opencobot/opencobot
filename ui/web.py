@@ -43,7 +43,10 @@ Endpoints:
   POST /api/gateway/orchestrator      set the architect + worker models
   POST /api/gateway/providers         add a cloud provider (a pasted key
                                        is stored in a 0600 file and is
-                                       never echoed back)
+                                       never echoed back -- only when the
+                                       ADR-013 opt-in
+                                       OPENCOBOT_ALLOW_UI_KEY_STORAGE=1
+                                       is set; refused otherwise)
 
 R-025: state-changing requests (POST) are Origin-checked against
 the UI's own origin (``http://127.0.0.1:<port>`` or
@@ -664,7 +667,10 @@ class WebUIBackend:
         than 1s to answer a loopback probe is reported unreachable,
         not waited on.
         """
-        from core.key_store import key_exists  # lazy
+        from core.key_store import (  # lazy
+            key_exists,
+            ui_key_storage_opted_in,
+        )
         from core.model_gateway import (  # lazy
             DEFAULT_ROLE_ASSIGNMENT,
             Gateway,
@@ -731,7 +737,12 @@ class WebUIBackend:
             elif (getattr(config, "api_key_env", None)
                     and os.environ.get(config.api_key_env)):
                 record["key_status"] = "env"
-            elif key_exists(self.state_dir, name):
+            elif (ui_key_storage_opted_in()
+                    and key_exists(self.state_dir, name)):
+                # A key file on disk counts as "stored" only while
+                # the opt-in is on: while it is off the gateway does
+                # not read the file, so the provider has no usable
+                # key and the status must not claim otherwise.
                 record["key_status"] = "stored"
             else:
                 record["key_status"] = "missing"
@@ -786,8 +797,16 @@ class WebUIBackend:
         .write_provider_entry publishes the entry atomically.
         Returns {"provider": <written record>, "key_stored": bool}.
         The key itself is never returned, logged or echoed.
+
+        Opt-in (audit PR3): storing a pasted key needs the ADR-013
+        opt-in (``OPENCOBOT_ALLOW_UI_KEY_STORAGE``). While it is off
+        (the default -- ADR-013 is still Proposed and contradicts
+        SECURITY.md invariant 6), a pasted key is refused with
+        ValueError and NOTHING is written: no key file, no provider
+        entry. Adding a provider with no key (the env-var way) still
+        works while the opt-in is off.
         """
-        from core.key_store import store_key  # lazy
+        from core.key_store import store_key, ui_key_storage_opted_in  # lazy
         from ui.gateway_config import write_provider_entry  # lazy
 
         if not isinstance(entry, dict):
@@ -831,6 +850,21 @@ class WebUIBackend:
                 None, "ollama", "openai-compatible", "cloud", "cli"):
             raise ValueError(
                 f"unknown provider kind: {entry.get('kind')!r}")
+        if isinstance(api_key, str) and api_key.strip() \
+                and not ui_key_storage_opted_in():
+            # ADR-013 is still Proposed and contradicts SECURITY.md
+            # invariant 6 (secrets only in the OS keychain): pasting
+            # a key into a 0600 file is refused until the maintainer
+            # opts in (OPENCOBOT_ALLOW_UI_KEY_STORAGE=1). Refuse the
+            # whole request -- storing the entry without its key
+            # would silently leave a provider that cannot authenticate.
+            raise ValueError(
+                "storing a pasted API key needs the opt-in "
+                "OPENCOBOT_ALLOW_UI_KEY_STORAGE=1: ADR-013 (file key "
+                "storage) is still Proposed and conflicts with "
+                "SECURITY.md invariant 6 (secrets only in the OS "
+                "keychain). Add the provider without a key and set "
+                "the env var instead, or enable the opt-in and retry")
         key_stored = False
         if isinstance(api_key, str) and api_key.strip():
             store_key(self.state_dir, name.strip(), api_key)
@@ -1956,6 +1990,12 @@ class _Handler(BaseHTTPRequestHandler):
 
         # 4. Models -------------------------------------------------------
         parts.append("<h2>Models</h2>")
+        # ADR-013 opt-in (audit PR3): while it is off, the gateway
+        # does not read key files and the key-paste field below is
+        # disabled, so the page must not tell the user to paste one.
+        from core.key_store import ui_key_storage_opted_in  # lazy
+
+        key_optin = ui_key_storage_opted_in()
         if not providers:
             parts.append("<p>(no providers configured)</p>")
         for provider in providers:
@@ -1967,7 +2007,10 @@ class _Handler(BaseHTTPRequestHandler):
                 "local": "No key needed — runs on this machine",
                 "env": "Key from environment variable",
                 "stored": "Key stored on this machine",
-                "missing": "No key — set the env var or paste one below",
+                "missing": ("No key — set the env var or paste one below"
+                            if key_optin else
+                            "No key — set the env var "
+                            "(pasting a key is disabled, see below)"),
             }.get(key_status, key_status)
             key_kind = "amber" if key_status == "missing" else "green"
             daily = provider.get("daily_usage", 0)
@@ -2026,6 +2069,36 @@ class _Handler(BaseHTTPRequestHandler):
                      + "<input type=\"submit\" value=\"Save planner + "
                      "workers\"></form>")
         parts.append("<h3>Add a cloud model</h3>")
+        # ADR-013 opt-in (audit PR3): the key-paste field is disabled
+        # with a visible warning while the opt-in is off (the
+        # default). The backend refuses a pasted key anyway
+        # (add_provider raises), so disabling the field is the honest
+        # UI face of the same gate, not the gate itself.
+        if key_optin:
+            key_field = ("<label>API key <input type=\"password\" "
+                         "name=\"api_key\" size=\"40\"></label>")
+            key_note = ("<p class=\"muted\">Prefer the env-var way: set "
+                        "<code>OMNIROUTER_API_KEY</code> (or your "
+                        "provider's var) before starting the daemon, then "
+                        "restart it. If you paste a key here instead, it "
+                        "is stored in a 0600 file on this machine only and "
+                        "never shown again. That file storage is NOT the "
+                        "OS keychain (ADR-013 is still Proposed) — it is "
+                        "enabled here only because the "
+                        "<code>OPENCOBOT_ALLOW_UI_KEY_STORAGE</code> "
+                        "opt-in is on.</p>")
+        else:
+            key_field = ("<label>API key <input type=\"password\" "
+                         "name=\"api_key\" size=\"40\" disabled></label>")
+            key_note = ("<p class=\"muted\">Pasting an API key is "
+                        "disabled: storing keys in a file (ADR-013) is "
+                        "still Proposed and conflicts with SECURITY.md "
+                        "invariant 6 — secrets live only in the OS "
+                        "keychain. Until the maintainer accepts ADR-013, "
+                        "set the provider's env var before starting the "
+                        "daemon instead. To opt into file key storage, "
+                        "start the daemon/UI with "
+                        "<code>OPENCOBOT_ALLOW_UI_KEY_STORAGE=1</code>.</p>")
         parts.append("<form method=\"post\" "
                      "action=\"/api/gateway/providers\">"
                      "<label>Name <input name=\"name\" size=\"30\"></label>"
@@ -2042,15 +2115,9 @@ class _Handler(BaseHTTPRequestHandler):
                      "<label>API key env var <input name=\"api_key_env\" "
                      "size=\"30\" placeholder=\"OMNIROUTER_API_KEY\">"
                      "</label>"
-                     "<label>API key <input type=\"password\" "
-                     "name=\"api_key\" size=\"40\"></label>"
-                     "<p class=\"muted\">Prefer the env-var way: set "
-                     "<code>OMNIROUTER_API_KEY</code> (or your "
-                     "provider's var) before starting the daemon, then "
-                     "restart it. If you paste a key here instead, it "
-                     "is stored in a 0600 file on this machine only and "
-                     "never shown again.</p>"
-                     "<input type=\"submit\" value=\"Add model\"></form>")
+                     + key_field
+                     + key_note
+                     + "<input type=\"submit\" value=\"Add model\"></form>")
         parts.append("<h3>Benchmark</h3>")
         bench_options = "".join(
             f"<option value=\"{esc(str(p.get('name', '')))}\">"
