@@ -385,8 +385,15 @@ def cmd_daemon_start(args):
     log_path = state_dir / "daemon.log"
     log_fh = open(log_path, "ab")
     try:
+        # R-031: the daemon's allowed roots are the operator's grant.
+        # Default is the daemon's working directory; pass
+        # --allowed-root (repeatable) to serve other workspaces.
+        daemon_argv = [sys.executable, "-m", "core.daemon",
+                       "--state-dir", str(state_dir)]
+        for root in (getattr(args, "allowed_roots", None) or []):
+            daemon_argv += ["--allowed-root", root]
         proc = subprocess.Popen(
-            [sys.executable, "-m", "core.daemon", "--state-dir", str(state_dir)],
+            daemon_argv,
             stdin=subprocess.DEVNULL, stdout=log_fh, stderr=log_fh,
             start_new_session=True, close_fds=True)
     finally:
@@ -1202,6 +1209,7 @@ def build_parser():
     # daemon
     p_daemon = sub.add_parser("daemon", help="manage the local daemon")
     daemon_sub = p_daemon.add_subparsers(dest="daemon_command", required=True)
+    daemon_parsers = {}
     for name, func, help_text in (
             ("start", cmd_daemon_start, "start the daemon (detached)"),
             ("stop", cmd_daemon_stop, "stop the daemon"),
@@ -1209,6 +1217,13 @@ def build_parser():
         p = daemon_sub.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         p.set_defaults(func=func)
+        daemon_parsers[name] = p
+    # R-031: the daemon serves only tokens scoped inside its allowed
+    # roots (default: its working directory). Grant more roots here.
+    daemon_parsers["start"].add_argument(
+        "--allowed-root", dest="allowed_roots", action="append", default=None,
+        help="filesystem root the daemon may serve tool calls for "
+             "(repeatable; default: the working directory only)")
 
     # policy
     p_policy = sub.add_parser("policy", help="query the policy engine")
