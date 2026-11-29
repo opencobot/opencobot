@@ -23,9 +23,20 @@ copy (R-009: the old ``cli/_fallback.py`` was deleted). When
 ``policyd`` (or the daemon) is running, the daemon path should be
 preferred; a future version of this server will route ``tools/call``
 through the daemon socket instead. Tool calls here still go through
-the same policy code: short-lived token scoped to the working
-directory (+ any paths named in the arguments), 600s, single
-tool, Level 3+ needs an explicit approval.
+the same policy code: short-lived token scoped to the operator-granted
+allowed roots (``--allowed-root`` / ``OPENCOBOT_ALLOWED_ROOTS``,
+default: the working directory only), 600s, single tool, Level 3+
+needs an explicit approval.
+
+Scope rule (R-031 / ADR-014): the token scope NEVER comes from the
+call arguments. An earlier version scoped the token to the cwd plus
+any existing path named in the arguments — including ``content`` —
+so a model (or injected content) could widen its own scope to any
+existing path it named, e.g. writing outside the workdir or
+overwriting the audit log. The CLI ``tool run`` path keeps the
+argument-derived scope because the human typing at the terminal is
+the operator granting those paths; the MCP server's arguments come
+from the model, so they are never a grant.
 
 Taint (R-020): every MCP client session is tainted by default — the
 per-call token is marked tainted before the tool runs, so a Level 3+
@@ -64,7 +75,7 @@ from cli._compat import (  # noqa: E402
     get_runtime,
     get_tools,
     normalize_run_result,
-    token_scope_folders,
+    resolve_allowed_roots,
 )
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -97,9 +108,12 @@ def _log(message):
 
 
 class MCPServer:
-    def __init__(self, state_dir, taint_by_default=True):
+    def __init__(self, state_dir, allowed_roots=None, taint_by_default=True):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        # R-031: the operator's grant, fixed at startup — default is
+        # the working directory only. Call arguments NEVER widen this.
+        self.allowed_roots = resolve_allowed_roots(allowed_roots)
         # Operator-only setting (startup flag / env var): the MCP
         # client and the model never see or change it.
         self._taint_by_default = bool(taint_by_default)
@@ -213,12 +227,15 @@ class MCPServer:
                                  "text": json.dumps({"ok": False, "verified": False,
                                                      "error": f"runtime unavailable: {exc}"})}] ,
                     "isError": True}
-        # Short-lived token scoped to cwd (+ paths named in the call),
-        # 600s, this one tool only.
+        # Short-lived token scoped to the operator-granted allowed
+        # roots, 600s, this one tool only. R-031: the scope NEVER
+        # comes from the call arguments — a path (or a path-shaped
+        # string such as `content`) named in the arguments is data,
+        # not a grant, and naming it must not widen the token.
         try:
             policy = runtime.policy
-            folders = token_scope_folders(arguments)
-            token = call_issue_token(policy, folders, [name], 600)
+            token = call_issue_token(policy, list(self.allowed_roots),
+                                     [name], 600)
         except Exception as exc:
             return {"content": [{"type": "text",
                                  "text": json.dumps({"ok": False, "verified": False,
@@ -258,7 +275,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenCobot MCP server (stdio JSON-RPC 2.0).")
     parser.add_argument("--state-dir", default=None,
                         help="state directory (default: $OPENCOBOT_STATE or ~/.opencobot)")
-    parser.add_argument("--no-default-taint", action="store_true",
+        parser.add_argument("--allowed-root", dest="allowed_roots", action="append",
+                                                        default=None,
+                            help="filesystem root tools may touch (repeatable; "
+                            "default: the working directory only; "
+                        "$OPENCOBOT_ALLOWED_ROOTS also works")
+          parser.add_argument("--no-default-taint", action="store_true",
                         help="operator opt-out: do NOT mark MCP session tokens "
                              "tainted by default (R-020). Without this flag "
                              "every MCP session is tainted and Level 3+ calls "
@@ -267,7 +289,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     taint_by_default = _mcp_taint_default_from_env() and not args.no_default_taint
-    server = MCPServer(state_dir, taint_by_default=taint_by_default)
+    server = MCPServer(state_dir,allowed_roots=args.allowed_roots,  taint_by_default=taint_by_default)
     _log(f"started (state dir {state_dir})")
     try:
         for line in sys.stdin:

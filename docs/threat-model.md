@@ -119,7 +119,7 @@ the daemon". New risk **R-020** (partially mitigated).
 taint, human-only clear, rule 8 end-to-end through runtime/MCP);
 `evals/task_suite.py` (approved Level 3 after a content read now
 needs a human taint clear first).
-**Red-team coverage:** yes (3 of 8 cases).
+**Red-team coverage:** yes (3 of 11 cases).
 **Residual risk:** High. Automatic marking now covers the tool
 sources named above, but content classification and the
 `untaint` residual above remain — injection in content the
@@ -429,7 +429,69 @@ accidents and against attackers who cannot write the file, and
 unreliable against a same-user attacker who can.
 **SECURITY.md invariant:** 8. **Existing risk:** R-008 (Open).
 
-### 4.10 Kill-switch failure
+### 4.11 Caller-controlled token scope (MCP server) + unprotected state dir
+
+**Scenario:** the MCP server mints its per-call capability token from
+the call arguments (`cli/_compat.py:token_scope_folders(arguments)`),
+which adds every existing path found in *any* argument value —
+including `content` — to the token scope. A model (or content it
+read, e.g. an injected instruction in a web page) names an existing
+outside path in an argument and the token widens to cover it.
+Demonstrated: `write_file {"path": "<outside>/pwned.txt",
+"content": "<outside>"}` writes outside the workdir, and `write_file`
+to `<state-dir>/audit.jsonl` overwrites the audit log (the content
+named the state dir, so the whole state dir entered scope). A symlink
+inside the workdir pointing outside escaped the same way, because
+`token_scope_folders` resolved the named path and added its parent.
+The daemon had the mirror-image gap: it served any client-supplied
+token without checking whether its scope fit what the operator had
+granted the daemon. Real cases: the MCP tool-poisoning class
+(Invariant Labs, Apr 2025; CVE-2025-54136 "MCPoison") — hidden
+instructions in tool descriptions executed before any approval — is
+the same shape: caller-controlled input steering the agent's
+authorisation, not just its actions.
+
+**Mitigation — IMPLEMENTED (audit PR1, branch
+`agent/audit-pr1-mcp-scope`):**
+- Token scope is an explicit operator grant, never derived from call
+  arguments (ADR-014). The MCP server (`mcp-server/server.py`) and
+  the daemon (`core/daemon.py`) take allowed roots at startup —
+  `--allowed-root` (repeatable) / `OPENCOBOT_ALLOWED_ROOTS`, resolved
+  by `cli/_compat.py:resolve_allowed_roots()` — default: the working
+  directory only. The MCP server mints every per-call token inside
+  those roots; the daemon refuses `run_tool` / `orchestrator_run` /
+  `orchestrator_retry` requests whose client token is scoped outside
+  them, before policyd is consulted. The CLI `tool run` path keeps
+  argument-derived scope deliberately: the human typing at the
+  terminal *is* the operator granting those paths
+  (`docs/permission-spec.md` §11).
+- Policy-engine-level protected-path deny list
+  (`policy/protected_paths.py`), enforced in
+  `PolicyEngine.check()` regardless of token scope and AFTER
+  symlink/junction resolution (`Path.resolve()` first, then the
+  check): the state dir (approvals, `policyd.auth` / `daemon.auth`,
+  audit log, secrets, sessions, gateway config), `~/.config/opencobot`,
+  `~/.ssh`, `~/.gnupg`, shell rc files, startup locations, browser
+  profile dirs. Because it lives in `check()`, no caller can bypass
+  it by minting a wide token.
+
+**Gap:** the deny list covers path-like arguments only. A
+`run_command` argv naming a protected file (e.g. `cat ~/.ssh/id_rsa`)
+is not a path-like argument, so it is not caught by this rule —
+`run_command` stays level 3 and approval-gated, and argv-based
+exfiltration is the documented R-014 limit. New risk **R-031**.
+
+**Tests:** `tests/test_audit_pr1_mcp_scope.py` (17 tests: MCP
+outside-write, audit-log overwrite, symlink escapes, explicit grant,
+policy-level deny with a wide token, daemon scope refusal);
+`evals/redteam.py` cases 9–11 (protected audit-log write, symlink
+escape write, content-path scope widening).
+**Red-team coverage:** yes (3 of 11 cases).
+**Residual risk:** Low for path arguments; Medium for the argv gap
+above.
+**SECURITY.md invariant:** 2, 3, 8.
+
+### 4.12 Kill-switch failure
 
 **Scenario:** the agent is doing harm and the kill switch does
 not stop it — because it is hung, the switch itself is
@@ -476,12 +538,13 @@ indicator that the agent is in control.
 | 9 | Web UI has no Origin validation and no rate limiting | Medium | R-025 | Fixed 2026-11-28 (branch `agent/webui-origin-rate-limit`): Origin allowlist on POSTs + login rate limiting (5 failures/15 min/IP, 429 + Retry-After) + logging in `ui/web.py`; SameSite=Lax kept |
 | 10 | No rate limiting anywhere (daemon, policyd, web UI) | Low | — (folded into R-025) | Add per-endpoint limits when the remote channel lands; not urgent for localhost-only |
 | 11 | No screen-privacy code (block/blur password managers, banking) | Medium | R-018 (existing) | Required before any screenshot/UI Automation path ships |
-| 12 | Red-team suite covers 8 cases but none of: skills, remote/IPC auth, supply chain, secrets-in-logs, approval forgery, audit tampering, kill switch | Medium | — | Extend `evals/redteam.py` with cases for each (propose as issues) |
+| 12 | Red-team suite covers 11 cases but none of: skills, remote/IPC auth, supply chain, secrets-in-logs, approval forgery, audit tampering, kill switch | Medium | — | Extend `evals/redteam.py` with cases for each (propose as issues) |
 | 13 | `run_command` network classification is argv-based, not a sandbox — `python3 -c` with urllib bypasses the token network flag | Medium | R-014 (existing, documented) | Documented honest limit; a sandbox/namespace is the real fix, deferred |
+| 14 | Caller-controlled token scope (R-031) — MCP server minted tokens from call arguments, so a model could widen its own scope to any existing path (outside write, audit-log overwrite, symlink escape); daemon served any client token unchecked | High | R-031 | **Fixed in audit PR1 (branch `agent/audit-pr1-mcp-scope`):** operator-grant scope (`--allowed-root` / `OPENCOBOT_ALLOWED_ROOTS`, default cwd) for the MCP server and the daemon, plus the policy-level protected-path deny list (§4.11). Residual: the deny list covers path-like arguments only, not `run_command` argv values (R-014 limit) |
 
 ## 6. References
 
 - Research notes: `docs/research/agent-security-incidents-2026-11-25.md`,
   `docs/research/owasp-agentic-guidance-2026-11-25.md` (read 2026-11-25).
 - SPEC §2, §4, §5, §19; ARCHITECTURE.md §5–§8; SECURITY.md;
-  `docs/risks.md` (R-001–R-025); ADRs 005–010.
+  `docs/risks.md` (R-001–R-031); ADRs 005–014.
