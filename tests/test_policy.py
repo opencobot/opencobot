@@ -23,6 +23,7 @@ from policy import (  # noqa: E402
     PolicyError,
     PolicyUnavailable,
 )
+from policy.engine import argument_hash  # noqa: E402
 from policy.policyd import _load_or_create_auth, serve  # noqa: E402
 from tests._procutil import unique_policyd_pipe  # noqa: E402
 
@@ -121,6 +122,68 @@ def test_revoke_approval(engine, token):
 
 def test_approvals_file_is_0600(engine, token):
     engine.approve(token.token_id, "delete_file", 3, {})
+    mode = stat.S_IMODE(os.stat(engine.state_dir / "approvals.json").st_mode)
+    assert mode == 0o600
+
+
+# -- approve_with_hash: re-approval from the audit arg_hash (R-007/R-024) --
+# NEW /policy entry point for the web UI "Waiting for you" inbox: the
+# audit log stores only the argument hash, never raw args, so a denied
+# call is re-approved from its hash. Binding is identical to approve().
+
+def test_approve_with_hash_matches_only_args_hashing_to_it(engine, token):
+    args = {"path": "a.txt", "mode": "w"}
+    arg_hash = argument_hash(args)
+    approval_id = engine.approve_with_hash(
+        token.token_id, "write_file", 2, arg_hash)
+    assert isinstance(approval_id, str) and len(approval_id) == 32
+    # Same args (key order does not matter: argument_hash is canonical).
+    assert engine.has_approval(
+        token.token_id, "write_file", 2, {"mode": "w", "path": "a.txt"})
+    assert engine.has_approval(token.token_id, "write_file", 2, args)
+    # Anything else does not match: different args, level, tool, token.
+    assert not engine.has_approval(
+        token.token_id, "write_file", 2, {"path": "a.txt", "mode": "r"})
+    assert not engine.has_approval(token.token_id, "write_file", 3, args)
+    assert not engine.has_approval(token.token_id, "delete_file", 2, args)
+    assert not engine.has_approval("other-token", "write_file", 2, args)
+    # The recorded approval unlocks the real level-3 check for those args.
+    engine.approve_with_hash(token.token_id, "delete_file", 3,
+                             argument_hash({}))
+    assert check(engine, token, "delete_file", 3).allowed is True
+
+
+@pytest.mark.parametrize("bad_hash", [
+    "", "abc", "0" * 63, "0" * 65, "g" * 64, "A" * 64,
+    "0" * 63 + "G", None, 123, b"0" * 64, ["0" * 64],
+])
+def test_approve_with_hash_rejects_bad_hash_shapes(engine, token, bad_hash):
+    with pytest.raises(ValueError):
+        engine.approve_with_hash(
+            token.token_id, "delete_file", 3, bad_hash)
+    # Nothing was recorded: no approval can ever match these args.
+    assert not engine.has_approval(token.token_id, "delete_file", 3, {})
+    assert not (engine.state_dir / "approvals.json").exists()
+
+
+def test_approve_with_hash_record_shape_matches_approve(engine, token):
+    arg_hash = argument_hash({"x": 1})
+    approval_id = engine.approve_with_hash(
+        token.token_id, "run_shell", 4, arg_hash, duration_seconds=60)
+    records = json.loads(
+        (engine.state_dir / "approvals.json").read_text(encoding="utf-8"))
+    assert len(records) == 1
+    record = records[0]
+    assert record == {
+        "id": approval_id,
+        "token_id": token.token_id,
+        "tool_name": "run_shell",
+        "level": 4,
+        "arg_hash": arg_hash,
+        "issued_at": record["issued_at"],
+        "expires_at": record["issued_at"] + 60,
+    }
+    # Same record shape, same file, same 0600 write as approve().
     mode = stat.S_IMODE(os.stat(engine.state_dir / "approvals.json").st_mode)
     assert mode == 0o600
 
@@ -363,6 +426,29 @@ def test_policyd_readonly_rejects_non_bool(policyd_server):
     assert client.get_readonly() is False
 
 
+def test_policyd_approve_with_hash_round_trip(policyd_server, tmp_path):
+    # NEW /policy entry point: re-approve a denied call from the audit
+    # arg_hash alone (raw args never stored, R-007/R-024).
+    _state, client = policyd_server
+    scope = tmp_path / "work"
+    scope.mkdir()
+    tok = client.issue_token([str(scope)], ["delete_file"])
+    args = {"path": str(scope / "a.txt")}
+    assert client.check(tok, "delete_file", 3, args).needs_approval is True
+    approval_id = client.approve_with_hash(
+        tok.token_id, "delete_file", 3, argument_hash(args))
+    assert isinstance(approval_id, str) and approval_id
+    assert client.check(tok, "delete_file", 3, args).allowed is True
+    # Different args do not match the hash approval.
+    assert client.check(
+        tok, "delete_file", 3, {"path": str(scope / "b.txt")}).allowed is False
+    # A bad hash is a bad request, never a recorded approval.
+    with pytest.raises(PolicyError, match="bad request"):
+        client._request("approve_with_hash", token_id=tok.token_id,
+                        tool_name="delete_file", level=3, arg_hash="not-a-hash")
+    assert client.check(tok, "delete_file", 3, args).allowed is True
+
+
 def test_policyd_revoke_approval_round_trip(policyd_server):
     state, client = policyd_server
     engine = PolicyEngine(state)
@@ -532,6 +618,25 @@ def test_client_revoke_approval_sends_op(state_dir):
     assert [(r["op"], r["approval_id"]) for r in fake.requests] == [
         ("revoke_approval", "appr-1"), ("revoke_approval", "nope"),
     ]
+
+
+def test_client_approve_with_hash_sends_op(state_dir):
+    # NEW /policy entry point: re-approval from the audit arg_hash.
+    client, fake = _client_with_fake_transport(state_dir, [
+        {"ok": True, "approval_id": "appr-hash-1"},
+    ])
+    arg_hash = argument_hash({"path": "/tmp/a.txt"})
+    assert client.approve_with_hash(
+        "tok-1", "delete_file", 3, arg_hash) == "appr-hash-1"
+    assert fake.requests[0] == {
+        "op": "approve_with_hash",
+        "auth": _load_or_create_auth(state_dir),
+        "token_id": "tok-1",
+        "tool_name": "delete_file",
+        "level": 3,
+        "arg_hash": arg_hash,
+        "duration_seconds": 600,
+    }
 
 
 def test_client_unavailable_when_no_daemon(tmp_path):

@@ -185,12 +185,13 @@ list, 0600). Scope per ADR-005 / R-007.
   mints its own token, so that approval will not match a later
   run unless the caller reuses the printed `token_id` (the code
   comment acknowledges this).
-- **Approval creation bypasses policyd auth in two places:** the
-  web UI (`ui/web.py:WebUIBackend._engine()`) and the daemon
-  (`core/daemon.py:Daemon._readonly_engine()`) construct a
-  `PolicyEngine` in-process and write policy state directly,
-  instead of going through policyd. See §9 flag F6 and the
-  threat model.
+- **Approval creation used to bypass policyd auth in two places:**
+  the web UI and the daemon constructed a `PolicyEngine`
+  in-process and wrote policy state directly. Closed under R-022:
+  both now route every policy write through `PolicyClient` to
+  policyd (`ui/web.py:WebUIBackend._policyd()`,
+  `core/daemon.py:Daemon._policy_client()`), and writes fail
+  closed when policyd is down. See §9 flag F6.
 
 ## 6. Network and egress flags
 
@@ -341,13 +342,14 @@ Flagged, not silently resolved. Each flag needs a human decision
 - **F6 — Policy-process separation.** ARCHITECTURE.md §2: "The
   model process and `daemon` cannot write to policy files,
   approvals or audit logs"; `policyd` is "separate user where
-  possible." Code: the **daemon and web UI construct a
-  `PolicyEngine` in-process** and write policy state directly —
-  `core/daemon.py:Daemon._readonly_engine()` (writes
-  `readonly.json`), `ui/web.py:WebUIBackend._engine()` (writes
-  `approvals.json`, `readonly.json`, kill-switch file) — bypassing
-  policyd and its auth token. And everything runs as the **same
-  OS user**; `policy/audit.py` states the boundary is "a
+  possible." Code: the daemon and web UI **used to** construct a
+  `PolicyEngine` in-process and write policy state directly,
+  bypassing policyd and its auth token. Closed under R-022: both
+  now write policy state only through `PolicyClient` to policyd
+  (`ui/web.py:WebUIBackend._policyd()`,
+  `core/daemon.py:Daemon._policy_client()`), failing closed when
+  policyd is down. What remains is that everything runs as the
+  **same OS user**; `policy/audit.py` states the boundary is "a
   same-user boundary, not a real OS boundary" (R-006).
 - **F7 — Workers / sandbox.** ARCHITECTURE.md §2/§5: short-lived
   **sandboxed worker** executors (low trust), sandbox option

@@ -25,6 +25,9 @@ Routing rules (SPEC.md 8.2/8.4, Phase 2 hybrid division):
 
 API keys are never stored in code and never logged: a key is read from the
 named environment variable at call time only, and attached by the gateway.
+When the env var is unset, the gateway falls back to a UI-entered key
+file under the state dir (``core.key_store.read_key``, ADR-013) -- env
+takes precedence, and the key never comes from ``gateway.json``.
 No network is used in tests -- pass a ``transport`` callable instead.
 """
 
@@ -40,6 +43,8 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
+from .key_store import read_key
+from .memory import default_state_dir
 from .usage import UsageStore
 
 _DEFAULT_BUDGET = 1000
@@ -458,6 +463,12 @@ class Gateway:
     ):
         self.configs: list[ProviderConfig] = (
             list(configs) if configs is not None else load_gateway_configs()
+        )
+        # State dir for UI-entered key files (ADR-013) and usage
+        # metering: the passed dir, else default_state_dir() -- the
+        # same default UsageStore uses. Stored as a Path.
+        self.state_dir: Path = (
+            Path(state_dir) if state_dir is not None else default_state_dir()
         )
         self._transport = transport
         self._budgets: dict = dict(budgets) if budgets else {}
@@ -907,7 +918,23 @@ class Gateway:
         headers = {"Content-Type": "application/json"}
         if config.api_key_env:
             # Read from the environment at call time only; never logged.
+            # Env takes precedence: only when the named env var is
+            # unset or empty does the gateway fall back to the
+            # UI-entered key file for this provider (ADR-013,
+            # ``core.key_store.read_key`` -- fail closed, returns None
+            # when no key is stored). With neither, the request goes
+            # out WITHOUT a key and fails gracefully downstream --
+            # "configured but no key" is never a crash here. The key
+            # itself is never logged: this module has no logging, and
+            # headers are only handed to the transport / urllib call.
             api_key = os.environ.get(config.api_key_env)
+            if not api_key:
+                try:
+                    api_key = read_key(self.state_dir, config.name)
+                except Exception:
+                    # read_key is specified never to raise, but a key
+                    # lookup must never break a request either.
+                    api_key = None
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
         return headers

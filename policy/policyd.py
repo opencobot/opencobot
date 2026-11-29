@@ -140,6 +140,24 @@ def handle_request(
                 int(request.get("duration_seconds", 600)),
             )
             return {"ok": True, "approval_id": approval_id}
+        if op == "approve_with_hash":
+            # NEW /policy entry point for the web UI "Waiting for you"
+            # inbox: re-approve an audit policy_decision entry whose
+            # raw args were never stored (R-007/R-024), from its
+            # arg_hash alone. Same exact-call binding as "approve"
+            # (token + tool + level + arg_hash); the engine validates
+            # the hash format and raises ValueError on anything that
+            # argument_hash() could never produce, so a bad hash is a
+            # bad request, never a recorded approval.
+            level = request.get("level")
+            approval_id = engine.approve_with_hash(
+                str(request.get("token_id", "")),
+                str(request.get("tool_name", "")),
+                int(level) if level is not None else None,
+                str(request.get("arg_hash", "")),
+                int(request.get("duration_seconds", 600)),
+            )
+            return {"ok": True, "approval_id": approval_id}
         if op == "readonly":
             # R-022: the daemon and the web UI used to build a
             # PolicyEngine in-process for this flag. The effective value

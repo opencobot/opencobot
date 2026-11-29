@@ -246,6 +246,34 @@ class PolicyClient:
         )
         return str(reply["approval_id"])
 
+    def approve_with_hash(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int | None = None,
+        arg_hash: str = "",
+        duration_seconds: int = 600,
+    ) -> str:
+        """Re-approve exactly one call by argument hash (R-007/R-024).
+
+        NEW /policy entry point for the web UI "Waiting for you"
+        inbox: the audit log stores only the argument hash, never raw
+        args, so a denied call is re-approved from its hash. The
+        binding is identical to :meth:`approve` — (token, tool, level,
+        arg_hash) — and the hash must be the 64-char lowercase hex
+        SHA-256 digest :func:`policy.engine.argument_hash` produces;
+        policyd rejects anything else.
+        """
+        reply = self._request(
+            "approve_with_hash",
+            token_id=token_id,
+            tool_name=tool_name,
+            level=level,
+            arg_hash=arg_hash,
+            duration_seconds=duration_seconds,
+        )
+        return str(reply["approval_id"])
+
     def get_readonly(self) -> bool:
         """Effective read-only flag from policyd (R-022)."""
         return bool(self._request("readonly")["readonly"])

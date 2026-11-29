@@ -1126,3 +1126,33 @@ def test_doctor_daemon_check_posix_not_running(state_dir, monkeypatch):
     by_name = {c["name"]: c for c in checks}
     assert by_name["daemon"]["status"] == "INFO"
     assert by_name["daemon"]["detail"] == "not running"
+
+
+# ---------------------------------------------------------------------------
+# Daemon gateway usage persistence
+# ---------------------------------------------------------------------------
+
+def test_daemon_gateway_usage_persists_to_state_dir(state_dir):
+    """The daemon's gateway must persist usage to <state_dir>/usage.sqlite.
+
+    Before this fix the daemon built ``Gateway()`` with no state_dir,
+    so its usage counts lived only in memory and the web UI could
+    never show them. A fresh ``Gateway(state_dir=...)`` reading the
+    same state dir must now see what the daemon recorded.
+    """
+    from core.daemon import Daemon
+    from core.model_gateway import Gateway
+
+    daemon = Daemon(state_dir)
+    store = daemon.gateway.usage_store
+    assert store is not None
+    assert store.state_dir == state_dir
+    assert store.db_path == state_dir / "usage.sqlite"
+    assert (state_dir / "usage.sqlite").is_file()
+
+    daemon.gateway.record_usage("ollama-local", 3)
+
+    fresh = Gateway(state_dir=state_dir)
+    assert fresh.budget_usage("ollama-local") == 3
+    assert fresh.monthly_budget_usage("ollama-local") == 3
+    assert fresh.usage_store.state_dir == state_dir

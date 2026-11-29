@@ -204,7 +204,7 @@ class Daemon:
         self.pipe_path = DAEMON_PIPE_PATH
         self.auth_token = _load_auth_token(self.state_dir)
         self.registry = dict(registry) if registry is not None else _load_registry()
-        self.gateway = gateway if gateway is not None else Gateway()
+        self.gateway = gateway if gateway is not None else Gateway(state_dir=self.state_dir)
         self._policy_client_obj: Any = None
         self._policy_client_tried = False
         self._stop = threading.Event()

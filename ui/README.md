@@ -46,8 +46,14 @@ browser history or a log: `?token=` query-parameter auth was removed
 | GET | `/api/audit` | Last audit entries (`?limit=`, default 50, cap 200) |
 | POST | `/api/readonly` | `{enabled: bool}` — persistent read-only flag; level 1+ tools are then denied with reason "read-only mode" |
 | POST | `/api/kill` | `{killed: bool}` (default true) — engage/release the kill switch |
-| GET | `/api/providers` | Configured gateway providers (name, kind, egress, model, base URL) |
-| GET | `/api/benchmark` | Benchmark report for `?provider=` — 501 until `core.benchmark` lands (Phase 2, Worker B), 404 for an unconfigured provider |
+| GET | `/api/providers` | Configured gateway providers, enriched (name, kind, egress, model, base URL, local/cloud, reachable, usage vs budget, roles, key status) |
+| GET | `/api/runs` | Last orchestrator run per project (newest first) |
+| POST | `/api/runs/{id}/retry` | Re-run a run's queued subtasks (503 when the daemon is unreachable) |
+| POST | `/api/approvals/by-hash` | Approve one denied call by its argument hash `{token_id, tool_name, level, arg_hash, duration_seconds?}` — the "Waiting for you" inbox flow; 400 on a bad hash |
+| POST | `/api/tokens` | Mint a token + approve one L3 call for it `{tool_name, args, scope_folders?, duration_seconds?}` — the token is shown once, in this response only |
+| POST | `/api/gateway/orchestrator` | Set the planner + worker models `{architect, workers}` — 400 on an unknown provider name |
+| POST | `/api/gateway/providers` | Add a cloud provider `{name, kind, base_url, model, egress, api_key_env, api_key?}` — a pasted key is stored in a 0600 file and never echoed back |
+| GET | `/api/benchmark` | Benchmark report for `?provider=` — HTML for browsers, JSON otherwise; 404 for an unconfigured provider |
 
 Browser form posts (Accept: text/html) redirect back to `/` after the
 action; API clients get JSON.
