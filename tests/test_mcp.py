@@ -160,12 +160,17 @@ def test_tools_call_unknown_tool_returns_is_error(mcp):
 
 
 def test_tools_call_denied_tool_returns_is_error(mcp):
+    # R-020: MCP sessions are tainted by default, so a Level 3 call is
+    # denied by the taint lock ("tainted context: level 3+ locked"),
+    # not merely for lack of approval — rule 8 precedes the approval
+    # gate, so an approval would not help either (see
+    # tests/test_auto_taint.py).
     resp = mcp.request("tools/call", {"name": "run_command",
                                       "arguments": {"argv": ["echo", "hi"]}})
     result = resp["result"]
     assert result["isError"] is True
     payload = json.loads(result["content"][0]["text"])
-    assert "needs approval" in payload["error"].lower()
+    assert "tainted context" in payload["error"]
 
 
 def test_unknown_method_returns_error_minus_32601(mcp):

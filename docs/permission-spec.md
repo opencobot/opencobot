@@ -118,17 +118,45 @@ Taint lives in `policy/engine.py` (`mark_tainted()`,
 State is `state_dir/taint.json` — `{token_id: {"tainted_at":
 <epoch>}}`, written 0600. Exposed over IPC as `policyd` ops
 `"taint"` / `"untaint"` and `PolicyClient.taint()` / `untaint()`.
+Automatic marking landed in the audit PR4 round (R-020, partial):
+taint is now set by the system, not only by an explicit caller.
 
-- **What gets tainted:** nothing automatically. There is **no code
-  that detects untrusted content** — no web/email/PDF/skill
-  scanner, no content classifier. Taint is set only by an explicit
-  caller: `engine.mark_tainted(token_id)`, `PolicyClient.taint()`,
-  the policyd `"taint"` op, or the per-call `tainted=True`
-  parameter into `check()` / `Runtime.run_tool()` / CLI
-  `--tainted`. `core/cli_providers.py` says "CLI output is
-  untrusted, tainted data" in a comment, but `run_cli_provider()`
-  returns the text **without calling `mark_tainted`** — the
-  comment is not wired to any marking.
+- **What gets tainted — automatically:**
+  - **Every MCP client session, by default.** `mcp-server/server.py`
+    marks each per-call token tainted before the tool runs, and
+    fails closed if marking fails. The default is operator-only: the
+    `--no-default-taint` startup flag or the
+    `OPENCOBOT_MCP_TAINT_DEFAULT` env var (`0/false/no/off` opts
+    out; anything unrecognised fails closed to tainted). The MCP
+    client and the model cannot change it — there is no per-call
+    parameter for it. Because MCP mints a fresh token per call and
+    marks each one, a per-token human clear does **not** carry to
+    the next MCP call; the human control that unblocks MCP Level 3
+    is the operator opt-out (see `tests/test_auto_taint.py`).
+  - **Tool output at the runtime boundary.** `core/runtime.py`
+    (`TAINTING_TOOLS`) marks the token tainted after a
+    content-returning tool succeeds (`exec_ok`): file content and
+    listings (`read_file`, `list_dir`, `search_files`, `git_status`,
+    `git_log`, `git_diff`), window titles and screen pixels
+    (`list_windows`, `screenshot`), and CLI output (`run_command`
+    stdout). Marking is best-effort and never fails the call (the
+    content was already returned); success is recorded in the
+    `tool_call` audit event as `auto_tainted`. A failed call
+    returns no content and does not taint. The marking works
+    through either a `PolicyEngine` (`mark_tainted`) or a
+    `PolicyClient` (`taint` op) — `core/runtime.py:
+    mark_token_tainted()` duck-types between them.
+  - **What is NOT marked:** there is no web/email/PDF tool in the
+    registry and no content classifier, so fetched web pages, mail
+    and documents cannot be marked by content — only by the tool
+    that returned them. Gateway CLI-provider output
+    (`core/cli_providers.py:run_cli_provider()`) is not marked at
+    the gateway boundary either — the gateway has no token/policy
+    handle there; it is covered only when consumed through an MCP
+    session (tainted by default). `file_info` / `file_hash` return
+    digests and sizes only (no attacker-controlled text) and
+    `system_info` / `list_processes` / `process_info` return local
+    system metadata, so they are not in the set.
 - **What is locked while tainted:** `effective_tainted =
   tainted_param or is_tainted(token.token_id)`. If tainted and
   `level >= 3`, the call is denied **even with a live approval**
@@ -137,9 +165,31 @@ State is `state_dir/taint.json` — `{token_id: {"tainted_at":
   when `token.network` is `False` — but the only network-capable
   tool (`run_command`) is level 3, so in practice a tainted
   network call is blocked through the level-3 lock.
+- **Clearing taint — human only:** taint is cleared only by
+  `engine.clear_taint()` / the policyd `"untaint"` op, reached by
+  the human through CLI `policy untaint --token-id …` (there is
+  also a `policy taint` command for the operator to mark a token
+  by hand, e.g. after reading untrusted content outside a tool
+  call). **No model-path code clears taint**: `core/runtime.py`,
+  `core/daemon.py`, `core/orchestrator.py`,
+  `core/model_gateway.py`, `core/cli_providers.py`,
+  `tools/definitions.py` and `mcp-server/server.py` contain no
+  `clear_taint(` / `untaint(` call — enforced by
+  `tests/test_auto_taint.py::test_no_model_path_code_clears_taint`.
+- **Residual — the `untaint` hole (stated plainly):** the policyd
+  `"untaint"` op is reachable by anyone holding `policyd.auth`,
+  which includes the daemon and the MCP server — so a compromised
+  daemon/MCP process could technically clear taint. The separate
+  approver credential that would close this is only a Proposed ADR
+  (PR #70, not implemented). Until it lands, the guarantee is
+  "no model-path code calls untaint", not "untaint is
+  uncallable by the daemon". See `docs/threat-model.md` §4.1.
 - **No expiry, no provenance:** taint lasts until an explicit
   `clear_taint()` / `"untaint"`; the record keeps only
-  `tainted_at`, not *what* tainted the context.
+  `tainted_at`, not *what* tainted the context. (The runtime
+  `tool_call` audit event records `auto_tainted` per call, so the
+  *which-tool* provenance exists in the audit log, not in
+  `taint.json`.)
 - **Stricter than the spec:** SECURITY.md invariant 4 says level
   3+ is "locked **or need approval**" while tainted; the code
   locks unconditionally (flag F4 in §9).
@@ -341,9 +391,12 @@ Flagged, not silently resolved. Each flag needs a human decision
 - **F4 — Taint semantics.** ARCHITECTURE.md §5: while tainted,
   "Level 3+ tools and outbound network are locked **or need
   approval**." Code: tainted level 3+ is **locked unconditionally,
-  even with an approval** (stricter than the spec). The spec also
-  implies taint is a property of content; the code has **no
-  automatic tainting** of any content (§4).
+  even with an approval** (stricter than the spec). Automatic
+  tainting now exists for the covered sources (§4: MCP sessions by
+  default, runtime content tools) — but there is still **no
+  content classifier** (no web/email/PDF scanning), and the
+  `untaint` op is reachable by any `policyd.auth` holder until
+  the approver credential (Proposed ADR, PR #70) lands.
 - **F5 — Sensitivity authority.** ARCHITECTURE.md §6: "`policyd`
   decides which model may see which data." Code: the **gateway**
   decides (`Gateway._is_eligible()`, `fallback_chain()`);
@@ -397,7 +450,9 @@ Flagged, not silently resolved. Each flag needs a human decision
 - Levels, tokens, taint, approvals, kill switch, read-only:
   `tests/test_policy.py`, `tests/test_approvals_scoped.py`,
   `tests/test_readonly.py`, `tests/test_r006_permissions.py`,
-  `tests/test_network_flag.py`.
+  `tests/test_network_flag.py`, `tests/test_auto_taint.py`
+  (automatic marking, MCP default taint, human-only clear,
+  rule 8 end-to-end).
 - Tools and `verify()` on real state: `tests/test_tools.py`,
   `tests/test_verify_list_processes.py`.
 - Gateway routing, egress, budgets, CLI providers:

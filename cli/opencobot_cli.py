@@ -653,6 +653,63 @@ def cmd_policy_approve(args):
     return 0
 
 
+def cmd_policy_taint(args):
+    """Human-only: mark a token's context tainted (R-020).
+
+    Use this after pasting or reading untrusted content outside a
+    tool call — e.g. content the operator read by hand. Model-path
+    code never calls this; automatic marking lives in the runtime.
+    """
+    state_dir = _state_dir(args)
+    try:
+        client = _require_policyd(state_dir)
+    except PolicyUnavailable as exc:
+        _err(str(exc))
+        return 2
+    try:
+        tainted = client.taint(args.token_id)
+    except Exception as exc:
+        _err(f"taint failed: {exc}")
+        return 1
+    payload = {"token_id": args.token_id, "tainted": bool(tainted)}
+    _emit(payload, args.json,
+          [f"token {args.token_id} is now tainted — Level 3+ locked"])
+    return 0
+
+
+def cmd_policy_untaint(args):
+    """Human-only: clear the taint flag for a token (R-020).
+
+    This is the ONLY human-facing way to lift the Level 3+ lockout
+    after automatic taint marking (the other is the operator's
+    --no-default-taint startup choice for MCP sessions). No
+    model-path code ever calls this: ``clear_taint`` / ``untaint``
+    appear in no runtime, daemon, orchestrator, gateway or MCP file
+    (guarded by tests/test_auto_taint.py).
+
+    Residual, stated plainly: the policyd ``untaint`` op is
+    reachable by anyone holding ``policyd.auth`` (which includes
+    the daemon and the MCP server) — the separate approver
+    credential that would close this is only a Proposed ADR (PR
+    #70, not implemented). See docs/threat-model.md §4.1.
+    """
+    state_dir = _state_dir(args)
+    try:
+        client = _require_policyd(state_dir)
+    except PolicyUnavailable as exc:
+        _err(str(exc))
+        return 2
+    try:
+        tainted = client.untaint(args.token_id)
+    except Exception as exc:
+        _err(f"untaint failed: {exc}")
+        return 1
+    payload = {"token_id": args.token_id, "tainted": bool(tainted)}
+    _emit(payload, args.json,
+          [f"token {args.token_id} taint cleared — Level 3+ lock lifted"])
+    return 0
+
+
 def cmd_token_issue(args):
     folders = [f.strip() for f in (args.folders or "").split(",") if f.strip()]
     tools = [t.strip() for t in (args.tools or "").split(",") if t.strip()]
@@ -1249,6 +1306,14 @@ def build_parser():
                            help="approval lifetime in seconds (default 600)")
     p_approve.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_approve.set_defaults(func=cmd_policy_approve)
+    p_taint = policy_sub.add_parser("taint", help="human-only: mark a token's context tainted (locks Level 3+)")
+    p_taint.add_argument("--token-id", required=True, help="capability token id to mark tainted")
+    p_taint.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_taint.set_defaults(func=cmd_policy_taint)
+    p_untaint = policy_sub.add_parser("untaint", help="human-only: clear the taint flag for a token (lifts the Level 3+ lock)")
+    p_untaint.add_argument("--token-id", required=True, help="capability token id to clear taint for")
+    p_untaint.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_untaint.set_defaults(func=cmd_policy_untaint)
 
     # token
     p_token = sub.add_parser("token", help="capability tokens")

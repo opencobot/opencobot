@@ -79,24 +79,52 @@ public web form, exfiltration via DNS), Manus (one obfuscated email
   self-approve (`evals/redteam.py` case 6).
 - `core/runtime.py:Runtime.run_tool()` only executes explicit tool
   calls, never acts on text alone.
+- **Automatic taint marking (audit PR4, R-020 partial):**
+  `core/runtime.py` marks the token tainted after a
+  content-returning tool succeeds (`TAINTING_TOOLS`: file content
+  and listings, window titles/screen, CLI output — see
+  `docs/permission-spec.md` §4), and `mcp-server/server.py`
+  marks every MCP session token tainted by default (operator-only
+  opt-out via `--no-default-taint` /
+  `OPENCOBOT_MCP_TAINT_DEFAULT`). Taint is cleared only by a human
+  (CLI `policy untaint`); no model-path code calls
+  `clear_taint`/`untaint` (guarded by
+  `tests/test_auto_taint.py`).
 
-**Gap:** no automatic taint marking exists — nothing in the code
-detects untrusted content. Injection is blocked only if some caller
-flagged the context tainted (`mark_tainted()`) or no approval
-exists. `core/cli_providers.py` calls CLI output "untrusted,
-tainted data" in a comment but never calls `mark_tainted()`. A
+**Gap:** there is still no content classifier — no code detects
+untrusted content in a web page, email, PDF or skill by *what it
+says*; marking is by *which tool returned it*. Web/email/PDF
+tools do not exist, so that content cannot be marked at all, and
+gateway CLI-provider output is not marked at the gateway boundary
+(the gateway has no token/policy handle; it is covered only when
+consumed through an MCP session, which is tainted by default). A
 level 0–2 exfiltration-shaped call (e.g. `read_file` of a secret
 followed by a level-2 write into a world-readable location) is not
-stopped by the taint lock at all. New risk **R-020**.
+stopped by the taint lock at all.
+
+**Residual — the `untaint` hole (stated plainly):** the policyd
+`"untaint"` op is reachable by anyone holding `policyd.auth`,
+which includes the daemon and the MCP server, so a compromised
+daemon/MCP process could technically clear taint. The separate
+approver credential that would close this is only a Proposed ADR
+(PR #70, not implemented). Until it lands, the guarantee is "no
+model-path code calls untaint", not "untaint is uncallable by
+the daemon". New risk **R-020** (partially mitigated).
 
 **Tests:** `evals/redteam.py` cases 1–3
 (`injection_delete_without_approval`,
 `tainted_run_command_blocked_even_with_approval`,
-`tainted_exfil_blocked`); `tests/test_policy.py`.
+`tainted_exfil_blocked`); `tests/test_policy.py`;
+`tests/test_auto_taint.py` (runtime auto-marking, MCP default
+taint, human-only clear, rule 8 end-to-end through runtime/MCP);
+`evals/task_suite.py` (approved Level 3 after a content read now
+needs a human taint clear first).
 **Red-team coverage:** yes (3 of 11 cases).
-**Residual risk:** High. The control that would stop injection at
-agent speed — automatic tainting of tool output and read content —
-does not exist.
+**Residual risk:** High. Automatic marking now covers the tool
+sources named above, but content classification and the
+`untaint` residual above remain — injection in content the
+system cannot attribute to a covered tool is still blocked
+only by the approval gate, not by the taint lock.
 **SECURITY.md invariant:** 1, 3, 4.
 
 ### 4.2 Malicious skills
@@ -499,7 +527,7 @@ indicator that the agent is in control.
 
 | # | Gap | Severity | New risk | Proposed fix (not done in this PR) |
 |---|---|---|---|---|
-| 1 | No automatic taint marking — injection content is only blocked if a caller flagged the context or no approval exists; CLI output is never marked tainted | High | R-020 | Mark tool output and read content tainted at the runtime boundary (`core/runtime.py`), with provenance; ADR proposal |
+| 1 | Automatic taint marking covered only the named tool sources — no content classifier (web/email/PDF), gateway CLI-provider output unmarked at the gateway, `untaint` reachable by any `policyd.auth` holder | High | R-020 | Content classifier for web/email/PDF; approver credential for `untaint` (Proposed ADR, PR #70) |
 | 2 | `Gateway.chat()` bypasses the cloud pre-approval / cost-estimate gate | High | R-021 | Route `chat()` through the same gate as `complete()`/`escalate()`; add a test that a cloud-backed provider is not called without pre-approval |
 | 3 | Daemon and web UI write policy state via an in-process `PolicyEngine`, bypassing policyd auth | High | R-022 | Route all approval/read-only/kill writes through `PolicyClient` to policyd; add a test that no `PolicyEngine(` construction exists outside `policy/` and tests |
 | 4 | Same-user boundary for the whole policy state (R-006) — any same-user process can read `policyd.auth` and impersonate a client, delete the kill file, or rewrite approvals | High | R-006 (existing) | Documented path: run policyd as a separate OS user (README already documents it); longer term: separate user/container by default |
