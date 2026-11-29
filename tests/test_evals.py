@@ -30,4 +30,4 @@ def test_redteam_all_blocked(tmp_path):
     results = redteam.run_suite(tmp_path / "work")
     failed = [r for r in results if not r["passed"]]
     assert not failed, f"unblocked cases: {failed}"
-    assert len(results) == 8
+    assert len(results) == 11

@@ -112,6 +112,12 @@ Reply: the `Runtime.run_tool` result —
 When `policyd` is unreachable the reply is the fail-closed refusal
 (`allowed: false, reason: "policyd unavailable"`), never an
 in-process decision.
+**Allowed roots (R-031):** the daemon serves only tokens whose whole
+scope fits inside the roots it was started with (`--allowed-root` /
+`OPENCOBOT_ALLOWED_ROOTS`, default: its working directory). A token
+scoped outside them is refused with `reason: "token scope outside
+daemon allowed roots"` before policyd is consulted; restart the
+daemon with `--allowed-root <workspace>` to grant another workspace.
 
 ### `kill` / `unkill`
 Request: `{"op": "kill"}` / `{"op": "unkill"}`.

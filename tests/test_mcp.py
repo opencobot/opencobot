@@ -18,9 +18,14 @@ SERVER = [sys.executable, "mcp-server/server.py"]
 
 
 class MCPClient:
-    def __init__(self, state_dir):
+    def __init__(self, state_dir, allowed_roots=None):
+        # R-031: the server's scope is the operator's grant, not the
+        # call arguments — the tests grant the tmp dir explicitly.
+        server_args = SERVER + ["--state-dir", str(state_dir)]
+        for root in (allowed_roots or []):
+            server_args += ["--allowed-root", str(root)]
         self.proc = subprocess.Popen(
-            SERVER + ["--state-dir", str(state_dir)],
+            server_args,
             cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1)
         self._next_id = 1
@@ -88,7 +93,7 @@ class MCPClient:
 def mcp(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
-    client = MCPClient(state)
+    client = MCPClient(state, allowed_roots=[tmp_path])
     try:
         resp = client.request("initialize", {})
         assert "result" in resp, resp

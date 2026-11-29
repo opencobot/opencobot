@@ -47,14 +47,17 @@ argument hash, never raw arguments (§7 of the audit rules in
 6. Any path-like argument (`path`, `source`, `destination`,
    `directory`, `folder`, `file`, `cwd`) outside the token's scope
    folders → deny (`"outside capability token scope"`).
-7. Network call with a token whose `network` flag is `False` → deny
+7. Any path-like argument naming a protected path (R-031, §11) →
+   deny (`"protected path: …"`), **regardless of token scope** and
+   after symlink/junction resolution.
+8. Network call with a token whose `network` flag is `False` → deny
    (`"network access not allowed by capability token"`).
-8. Tainted context and `level >= 3` → deny (`"tainted context:
+9. Tainted context and `level >= 3` → deny (`"tainted context:
    level 3+ locked"`) — **even when a live approval exists**.
-9. `level == 4` or `level == 3`: allowed only with a live approval
-   matching the exact call; otherwise deny with
-   `needs_approval=True`.
-10. `level in (0, 1, 2)`: allowed.
+10. `level == 4` or `level == 3`: allowed only with a live approval
+    matching the exact call; otherwise deny with
+    `needs_approval=True`.
+11. `level in (0, 1, 2)`: allowed.
 
 `Runtime.run_tool()` (`core/runtime.py`) computes `network_call` via
 `_is_network_call()` and passes `tainted` through; the daemon refuses
@@ -89,6 +92,16 @@ unavailable"` — no in-process fallback).
 - **No signature:** the token carries no MAC/HMAC; trust comes from
   the transport (`policyd.auth` / `daemon.auth`, 0600 files, checked
   with `secrets.compare_digest` in the daemon), not from the token.
+- **Who decides the scope (R-031, ADR-014, §11):** scope is an
+  **operator grant**, never derived from call arguments. The MCP
+  server and the daemon take their allowed roots at startup
+  (`--allowed-root` / `OPENCOBOT_ALLOWED_ROOTS`, default: the working
+  directory only) and mint/serve tokens only inside them; the daemon
+  additionally refuses client tokens scoped outside its roots. The
+  CLI `tool run` / `policy check` / `policy approve` path is the one
+  exception: the human typing at the terminal is the operator, so
+  `cli/_compat.py:token_scope_folders()` still scopes those tokens
+  to the cwd plus paths the human named in `--args-json`.
 - **No `apps` field:** ARCHITECTURE.md §5 says tokens carry
   "folders, apps, tools, network, duration" — the code has no `apps`
   field and no app scoping (flag F2 in §9). There is also no
@@ -391,7 +404,68 @@ Flagged, not silently resolved. Each flag needs a human decision
   `tests/test_gateway.py`, `tests/test_gateway2.py`,
   `tests/test_cli_providers.py`, `tests/test_r010_r013.py`,
   `tests/test_live_fixes.py`.
-- Red-team behaviour (8 cases): `evals/redteam.py`,
+- Red-team behaviour (11 cases): `evals/redteam.py`,
   `tests/test_evals.py`.
 - Web UI auth and approvals: `tests/test_webui.py`.
 - Audit log: `tests/test_audit.py`, `tests/test_audit_windows.py`.
+- Operator-grant scope + protected paths (R-031):
+  `tests/test_audit_pr1_mcp_scope.py`.
+
+## 11. Operator-grant scope and protected paths (R-031, ADR-014)
+
+**The bug.** The MCP server minted its per-call token with
+`cli/_compat.py:token_scope_folders(arguments)`, which adds every
+existing path found in *any* argument value — including `content` —
+to the token scope. A model (or content it read) could widen its own
+scope to any existing path it named: `write_file {"path":
+"<outside>/pwned.txt", "content": "<outside>"}` wrote outside the
+workdir, and `write_file` to `<state-dir>/audit.jsonl` overwrote the
+audit log (the content named the state dir, so the whole state dir
+entered scope). The scope came from the caller, not the operator.
+
+**The model now.** Token scope is an explicit operator grant:
+
+- The MCP server (`mcp-server/server.py:MCPServer`) and the daemon
+  (`core/daemon.py:Daemon`) take their allowed roots at startup —
+  `--allowed-root` (repeatable) or `OPENCOBOT_ALLOWED_ROOTS`
+  (`os.pathsep`-separated), resolved by
+  `cli/_compat.py:resolve_allowed_roots()` — default: the working
+  directory only. The MCP server mints every per-call token inside
+  those roots; the daemon refuses `run_tool` / `orchestrator_run` /
+  `orchestrator_retry` requests whose client token is scoped outside
+  them, before policyd is consulted.
+- The CLI `tool run` / `policy check` / `policy approve` path keeps
+  `token_scope_folders()`: the human typing the command at their own
+  terminal *is* the operator, so the paths they named are a grant.
+  This is a deliberate, documented difference — not an oversight.
+  Any future server-side caller must use `resolve_allowed_roots()`,
+  never `token_scope_folders()`.
+
+**Protected-path deny list.** On top of scope,
+`policy/protected_paths.py` denies a second, unconditional set,
+enforced in `PolicyEngine.check()` (decision-order rule 7) so no
+caller can bypass it by minting a wide token:
+
+- the whole state dir (approvals, `policyd.auth` / `daemon.auth`,
+  audit log, secrets, sessions, gateway config when it lives there);
+- the gateway config dir (`~/.config/opencobot`);
+- `~/.ssh`, `~/.gnupg`;
+- shell rc files (`~/.bashrc`, `~/.zshrc`, `~/.profile`, …) and
+  startup locations (`~/.config/autostart`, Windows Startup folder);
+- browser profile dirs (Chrome/Chromium/Brave/Edge/Opera/Firefox
+  profiles, `~/.mozilla`, macOS `~/Library/Application Support/…`).
+
+The check resolves the path first (`Path.resolve()`, which follows
+symlinks and — on Windows — junctions), then compares against the
+list, so a symlink inside the scope pointing at a protected location
+is still denied. Internal writes that never pass through `check()`
+(audit appends, `write_file` snapshots, screenshots, trash) are
+unaffected.
+
+**Known limit.** The deny list covers path-like arguments (`path`,
+`source`, `destination`, `directory`, `folder`, `file`, `cwd`). A
+`run_command` argv naming a protected file (e.g. `cat ~/.ssh/id_rsa`)
+is not a path-like argument, so it is not caught by this rule —
+`run_command` stays level 3 and approval-gated, and argv-based
+exfiltration is the documented R-014 limit. Extending the deny list
+to argv values is follow-up work, not part of this change.
