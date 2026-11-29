@@ -66,6 +66,7 @@ take effect for the daemon and policyd immediately (same files).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import html
 import json
 import logging
@@ -91,6 +92,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 DEFAULT_PORT = 8765
 ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 MAX_AUDIT_LIMIT = 200
+
+# Per-provider reachability probe budget for the models tab (seconds).
+# A provider that is up answers a loopback probe in milliseconds and
+# a provider that is down refuses instantly; only a hung / black-holed
+# connection consumes the timeout. Probes run in parallel (see
+# providers_enriched), so the whole enrichment costs at most ~1s no
+# matter how many providers are configured — a page load must never
+# stall on network probes.
+PROVIDER_PING_TIMEOUT_SECONDS = 1
 
 # R-025: login rate limiting. 5 failed POST /login attempts per
 # client IP within a 15-minute window, then HTTP 429 with a
@@ -645,6 +655,14 @@ class WebUIBackend:
         status. Never includes a key value. A limit of None means
         unlimited (rendered as "no limit" by the page); in practice
         Gateway always supplies a numeric default budget.
+
+        Reachability probes run in PARALLEL with a short timeout
+        (PROVIDER_PING_TIMEOUT_SECONDS): the status page renders this
+        on every load, and probing serially at the gateway's 2s
+        default let two hung providers stall GET / past a 5s client
+        timeout (CI on Windows, PR #68). A provider that needs longer
+        than 1s to answer a loopback probe is reported unreachable,
+        not waited on.
         """
         from core.key_store import key_exists  # lazy
         from core.model_gateway import (  # lazy
@@ -665,6 +683,28 @@ class WebUIBackend:
                 continue
             if name:
                 roles_by_provider.setdefault(str(name), []).append(role)
+        # Reachability first, in parallel: Gateway.ping is stateless
+        # per call (one fresh urllib request per provider), so probing
+        # from worker threads is safe. A probe that raises is
+        # unreachable, never fatal.
+        reachable: dict[str, bool] = {}
+        if configs:
+            def _probe(config):  # noqa: ANN001, ANN202
+                try:
+                    return bool(gateway.ping(
+                        config, timeout=PROVIDER_PING_TIMEOUT_SECONDS))
+                except Exception:
+                    return False
+
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(configs), 8)) as pool:
+                futures = {pool.submit(_probe, c): c for c in configs}
+                for fut in concurrent.futures.as_completed(futures):
+                    cfg = futures[fut]
+                    try:
+                        reachable[cfg.name] = bool(fut.result())
+                    except Exception:
+                        reachable[cfg.name] = False
         enriched = []
         for config in configs:
             record = _provider_record(config)
@@ -673,10 +713,7 @@ class WebUIBackend:
             local_flag = getattr(config, "is_local_only", False)
             record["local"] = bool(
                 local_flag() if callable(local_flag) else local_flag)
-            try:
-                record["reachable"] = bool(gateway.ping(config))
-            except Exception:
-                record["reachable"] = False
+            record["reachable"] = reachable.get(name, False)
             try:
                 record["daily_usage"] = int(gateway.budget_usage(name))
                 record["monthly_usage"] = int(

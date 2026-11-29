@@ -888,6 +888,70 @@ def test_providers_enriched_records(server):
             "local", "env", "stored", "missing")
 
 
+def test_status_page_does_not_stall_on_hung_providers(
+        server, tmp_path, monkeypatch):
+    """GET / must not stall on provider reachability probes (PR #68).
+
+    Three providers point at a tar-pit: a listener that accepts
+    connections and never answers. Probing them serially at the
+    gateway's 2s default would stall the page for ~6s — past the 5s
+    client timeout, which is what failed test-windows on PR #68
+    (test_r013_session_cookie_authenticates, whose only extra step
+    over the passing cookie tests is GET /). Probes run in parallel
+    with a 1s budget, so the page loads in ~1s however many providers
+    hang.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+    held = []
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                listener.settimeout(0.2)
+                conn, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            held.append(conn)  # never read, never answer, never close
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        gw = {"providers": [
+            {"name": "hung-a", "kind": "ollama",
+             "base_url": f"http://127.0.0.1:{port}", "model": "x"},
+            {"name": "hung-b", "kind": "openai-compatible",
+             "base_url": f"http://127.0.0.1:{port}/v1", "model": "y"},
+            {"name": "hung-c", "kind": "ollama",
+             "base_url": f"http://127.0.0.1:{port}", "model": "z"},
+        ]}
+        path = tmp_path / "gateway.json"
+        path.write_text(json.dumps(gw))
+        monkeypatch.setenv("OPENCOBOT_GATEWAY_CONFIG", str(path))
+        start = time.monotonic()
+        status, body = fetch_auth(server, "/")
+        elapsed = time.monotonic() - start
+        assert status == 200
+        assert "OpenCobot" in body
+        assert elapsed < 4, (
+            f"status page took {elapsed:.2f}s with hung providers")
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        for conn in held:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        listener.close()
+
+
 def test_benchmark_html_page_for_browsers(server):
     status, body = fetch_auth(server, "/api/benchmark",
                               headers={"Accept": "text/html"})
