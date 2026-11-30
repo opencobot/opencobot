@@ -264,9 +264,13 @@ def test_status_by_run_id_and_project(env):
     assert daemon.handle_request(
         {"auth": daemon.auth_token, "op": "orchestrator_status",
          "project": "nope"})["ok"] is False
-    assert daemon.handle_request(
-        {"auth": daemon.auth_token,
-         "op": "orchestrator_status"})["ok"] is False
+    # No run_id and no project: the registry listing (ADR-017) —
+    # the completed sync run is no longer "running", so the list
+    # is empty here, but the call succeeds instead of erroring.
+    listing = daemon.handle_request(
+        {"auth": daemon.auth_token, "op": "orchestrator_status"})
+    assert listing["ok"] is True
+    assert isinstance(listing.get("runs"), list)
 
 
 def test_status_needs_no_policyd(env, monkeypatch):

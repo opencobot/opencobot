@@ -42,11 +42,10 @@ Endpoints:
                                        in this response only
   POST /api/gateway/orchestrator      set the architect + worker models
   POST /api/gateway/providers         add a cloud provider (a pasted key
-                                       is stored in a 0600 file and is
-                                       never echoed back -- only when the
-                                       ADR-013 opt-in
-                                       OPENCOBOT_ALLOW_UI_KEY_STORAGE=1
-                                       is set; refused otherwise)
+                                       is ALWAYS refused -- ADR-017 retires
+                                       the ADR-013 opt-in; only
+                                       ``api_key_env`` names the env var
+                                       holding the key)
 
 R-025: state-changing requests (POST) are Origin-checked against
 the UI's own origin (``http://127.0.0.1:<port>`` or
@@ -75,6 +74,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -631,12 +631,14 @@ class WebUIBackend:
             duration_seconds=duration))
 
     def issue_token(self, scope_folders: list[str], tools: list[str],
-                    duration_seconds: int = 600) -> dict:
+                    duration_seconds: int = 600,
+                    network: bool = False) -> dict:
         """Mint a short-lived capability token via policyd (R-022).
 
         Returns the token as a plain dict (token_id, scope_folders,
         tools, network, expires_at, issued_at). Raises
-        PolicyUnavailable when policyd is down.
+        PolicyUnavailable when policyd is down. ``network`` defaults
+        to False: chat run tokens never get network access.
         """
         client = self._policyd()
         if client is None:
@@ -644,11 +646,221 @@ class WebUIBackend:
 
             raise PolicyUnavailable("policyd unavailable")
         token = client.issue_token(list(scope_folders), list(tools),
-                                   duration_seconds=duration_seconds)
+                                   duration_seconds=duration_seconds,
+                                   network=bool(network))
         to_dict = getattr(token, "to_dict", None)
         if callable(to_dict):
             return dict(to_dict())
         return dict(token)
+
+    # -- web UI v4 (ADR-017): Settings + chat runner -------------------
+    # The policyd-mediated methods below call the matching PolicyClient
+    # op of the same name and fail closed (PolicyUnavailable) when
+    # policyd is down, exactly like approve/set_readonly above. The
+    # R-022 rule applies: the UI never writes policy state files
+    # directly. Read-side helpers (get_ui_settings, list_workspaces,
+    # list_disabled_tools) degrade to safe defaults when policyd is
+    # unreachable, so the Settings page still loads; writes never
+    # degrade -- they raise instead.
+    _UI_SETTINGS_DEFAULTS = {"default_mode": "ask",
+                             "ask_before_online": True}
+
+    def record_settings_change(self, action: str,
+                               details: dict | None = None) -> dict:
+        """Audit one Settings change through policyd (ADR-017 rule 1).
+
+        Appends a ``settings_changed`` audit event (action + details,
+        never secret values). Raises PolicyUnavailable when policyd
+        is down -- the caller must not write anything further.
+        """
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        result = client.record_settings_change(action, details or {})
+        return dict(result) if isinstance(result, dict) else {"ok": True}
+
+    def deny_request(self, token_id: str, tool_name: str, level: int,
+                     arg_hash: str) -> dict:
+        """Record a denied approval request through policyd.
+
+        Raises PolicyUnavailable when policyd is down.
+        """
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        result = client.deny_request(token_id, tool_name, level, arg_hash)
+        return dict(result) if isinstance(result, dict) else {"ok": True}
+
+    def set_tool_disabled(self, tool_name: str, disabled: bool) -> dict:
+        """Add/remove a tool from policyd's disabled-tool set.
+
+        Raises PolicyUnavailable when policyd is down. The caller
+        (the Tools toggle handler) enforces the restriction-only
+        rule before calling this -- never trust the form.
+        """
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        result = client.set_tool_disabled(tool_name, bool(disabled))
+        return dict(result) if isinstance(result, dict) else {"ok": True}
+
+    def list_disabled_tools(self) -> list[str]:
+        """Names of currently disabled tools (safe default: none)."""
+        client = self._policyd()
+        if client is None:
+            return []
+        try:
+            result = client.list_disabled_tools()
+        except Exception:
+            return []
+        return [str(t) for t in result] if isinstance(result, list) else []
+
+    def list_workspaces(self) -> list[dict]:
+        """Stored operator-granted workspaces (safe default: none)."""
+        client = self._policyd()
+        if client is None:
+            return []
+        try:
+            result = client.list_workspaces()
+        except Exception:
+            return []
+        if not isinstance(result, list):
+            return []
+        return [dict(w) for w in result if isinstance(w, dict)]
+
+    def set_workspace(self, path: str, access: str) -> dict:
+        """Grant a workspace (read-only/read-write) through policyd."""
+        if access not in ("read-only", "read-write"):
+            raise ValueError("workspace access must be read-only or read-write")
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        result = client.set_workspace(path, access)
+        return dict(result) if isinstance(result, dict) else {"ok": True}
+
+    def remove_workspace(self, path: str) -> bool:
+        """Remove a stored workspace grant through policyd."""
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        return bool(client.remove_workspace(path))
+
+    def get_ui_settings(self) -> dict:
+        """UI settings (safe defaults when policyd is unreachable)."""
+        client = self._policyd()
+        if client is None:
+            return dict(self._UI_SETTINGS_DEFAULTS)
+        try:
+            result = client.get_ui_settings()
+        except Exception:
+            return dict(self._UI_SETTINGS_DEFAULTS)
+        settings = dict(self._UI_SETTINGS_DEFAULTS)
+        if isinstance(result, dict):
+            for key in settings:
+                if key in result:
+                    settings[key] = result[key]
+        return settings
+
+    def set_ui_setting(self, key: str, value) -> dict:
+        """Persist one UI setting through policyd."""
+        if key not in ("default_mode", "ask_before_online"):
+            raise ValueError(f"unknown UI setting: {key!r}")
+        if key == "default_mode" and value not in ("look", "ask", "every"):
+            raise ValueError("default_mode must be look, ask or every")
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        result = client.set_ui_setting(key, value)
+        return dict(result) if isinstance(result, dict) else {"ok": True}
+
+    def forget_memory(self, key: str) -> None:
+        """Delete one Memory key (never an orchestrator run record)."""
+        from core.memory import Memory  # lazy
+
+        if not isinstance(key, str) or not key:
+            raise ValueError("memory key must be a non-empty string")
+        if key.startswith("orchestrator:"):
+            raise ValueError("run records cannot be forgotten from Settings")
+        Memory(self.state_dir).delete(key)
+
+    def remove_provider(self, name: str) -> dict:
+        """Remove a gateway provider entry (ADR-017).
+
+        Only the gateway.json entry is removed; a previously stored
+        key file (ADR-013) is left alone -- the gateway still reads
+        previously stored keys, and core/key_store.py is untouched.
+        """
+        from ui.gateway_config import remove_provider_entry  # lazy
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("provider name must be a non-empty string")
+        remaining = remove_provider_entry(name.strip())
+        return {"removed": name.strip(), "providers": remaining}
+
+    def reset_settings(self) -> dict:
+        """Reset UI settings + tool toggles to defaults (ADR-017).
+
+        Clears the disabled-tool set, restores default_mode "ask"
+        and ask_before_online True, and audits the reset. NEVER
+        touches workspaces or run records; chats stay.
+        """
+        for tool_name in self.list_disabled_tools():
+            self.set_tool_disabled(tool_name, False)
+        self.set_ui_setting("default_mode", "ask")
+        self.set_ui_setting("ask_before_online", True)
+        return self.record_settings_change(
+            "settings_reset",
+            {"default_mode": "ask", "ask_before_online": True})
+
+    def audit_verify(self) -> dict:
+        """Verify the audit hash chain via policyd."""
+        client = self._policyd()
+        if client is None:
+            from policy.client import PolicyUnavailable  # lazy
+
+            raise PolicyUnavailable("policyd unavailable")
+        return dict(client.audit_verify())
+
+    def allowed_workspaces(self) -> list[str]:
+        """Workspace roots the chat composer may offer.
+
+        The daemon's allowed roots (when the daemon answers its
+        status op), plus the stored workspaces, plus the UI process
+        working directory (the default workspace). Order preserved,
+        duplicates dropped.
+        """
+        roots: list[str] = []
+        reply = self._daemon_request("status")
+        if isinstance(reply, dict):
+            for root in reply.get("allowed_roots") or []:
+                if isinstance(root, str) and root.strip():
+                    roots.append(root.strip())
+        for workspace in self.list_workspaces():
+            path = workspace.get("path")
+            if isinstance(path, str) and path.strip():
+                roots.append(path.strip())
+        cwd = os.getcwd()
+        if cwd not in roots:
+            roots.append(cwd)
+        seen: set[str] = set()
+        unique = []
+        for root in roots:
+            if root not in seen:
+                seen.add(root)
+                unique.append(root)
+        return unique
 
     def providers_enriched(self) -> list[dict]:
         """One dict per configured provider (same order as providers()).
@@ -790,23 +1002,18 @@ class WebUIBackend:
         non-empty name, no key-carrying field, string fields, valid
         egress, plus the loader rules that a new name needs a kind
         and the kind must be one the loader knows) so a bad entry
-        never stores a key. The key, when
-        given, is stored FIRST via core.key_store (0600 file under
-        <state-dir>/secrets/) so a key-store failure leaves no
-        half-configured provider; then ui.gateway_config
+        never stores a key. Then ui.gateway_config
         .write_provider_entry publishes the entry atomically.
-        Returns {"provider": <written record>, "key_stored": bool}.
+        Returns {"provider": <written record>, "key_stored": False}.
         The key itself is never returned, logged or echoed.
 
-        Opt-in (audit PR3): storing a pasted key needs the ADR-013
-        opt-in (``OPENCOBOT_ALLOW_UI_KEY_STORAGE``). While it is off
-        (the default -- ADR-013 is still Proposed and contradicts
-        SECURITY.md invariant 6), a pasted key is refused with
-        ValueError and NOTHING is written: no key file, no provider
-        entry. Adding a provider with no key (the env-var way) still
-        works while the opt-in is off.
+        ADR-017 retires ADR-013's UI key-entry opt-in: a pasted key
+        is ALWAYS rejected now, even with
+        OPENCOBOT_ALLOW_UI_KEY_STORAGE=1 -- Settings must never show
+        or accept secrets (ADR-017 rule 4). The opt-in env var no
+        longer gates anything in the UI. core/key_store.py stays:
+        the gateway still reads previously stored keys.
         """
-        from core.key_store import store_key, ui_key_storage_opted_in  # lazy
         from ui.gateway_config import write_provider_entry  # lazy
 
         if not isinstance(entry, dict):
@@ -850,27 +1057,18 @@ class WebUIBackend:
                 None, "ollama", "openai-compatible", "cloud", "cli"):
             raise ValueError(
                 f"unknown provider kind: {entry.get('kind')!r}")
-        if isinstance(api_key, str) and api_key.strip() \
-                and not ui_key_storage_opted_in():
-            # ADR-013 is still Proposed and contradicts SECURITY.md
-            # invariant 6 (secrets only in the OS keychain): pasting
-            # a key into a 0600 file is refused until the maintainer
-            # opts in (OPENCOBOT_ALLOW_UI_KEY_STORAGE=1). Refuse the
+        if isinstance(api_key, str) and api_key.strip():
+            # ADR-017 (rule 4) retires the ADR-013 UI opt-in: a
+            # pasted key is refused unconditionally. Refuse the
             # whole request -- storing the entry without its key
             # would silently leave a provider that cannot authenticate.
             raise ValueError(
-                "storing a pasted API key needs the opt-in "
-                "OPENCOBOT_ALLOW_UI_KEY_STORAGE=1: ADR-013 (file key "
-                "storage) is still Proposed and conflicts with "
-                "SECURITY.md invariant 6 (secrets only in the OS "
-                "keychain). Add the provider without a key and set "
-                "the env var instead, or enable the opt-in and retry")
-        key_stored = False
-        if isinstance(api_key, str) and api_key.strip():
-            store_key(self.state_dir, name.strip(), api_key)
-            key_stored = True
+                "pasting an API key into the web UI is not allowed "
+                "(ADR-017 rule 4: Settings never accepts secrets). "
+                "Add the provider without a key and set the named "
+                "env var instead")
         written = write_provider_entry(entry)
-        return {"provider": written, "key_stored": key_stored}
+        return {"provider": written, "key_stored": False}
 
     def runs(self) -> list[dict]:
         """Last orchestrator run per project, newest first (read-only).
@@ -1064,6 +1262,44 @@ label .hint{color:#666;font-size:13px}
 code{background:#f0ede6;padding:1px 5px;border-radius:4px}
 pre{background:#fff;border:1px solid #ddd6c8;border-radius:8px;padding:12px;overflow:auto}
 footer{margin-top:32px;color:#666;font-size:14px}
+/* Web UI v4 (ADR-017): chat-first layout + dark theme. The theme is a
+   `theme` cookie (light/dark); pages add class="dark" on <html> when
+   the cookie says dark. */
+html.dark body{background:#17191d;color:#e6e6e6}
+html.dark .card,html.dark .box,html.dark table,html.dark pre,html.dark input,html.dark select,html.dark textarea{background:#24272c;color:#e6e6e6;border-color:#444}
+html.dark th{background:#2a2d32}
+html.dark code{background:#333}
+html.dark a{color:#8ab4ff}
+html.dark .muted,html.dark p.lede,html.dark footer{color:#aaa}
+html.dark h2{border-color:#444}
+html.dark input[type=submit],html.dark button{background:#3a7d4f;border-color:#3a7d4f}
+.layout{display:flex;gap:16px;align-items:flex-start}
+.sidebar{flex:0 0 200px;background:#fff;border:1px solid #ddd6c8;border-radius:10px;padding:12px 14px}
+html.dark .sidebar{background:#24272c;border-color:#444}
+.sidebar ul{list-style:none;padding:0;margin:6px 0}
+.sidebar li{margin:4px 0}
+.chatcol{flex:1;min-width:0}
+.panel{flex:0 0 300px;background:#fff;border:1px solid #ddd6c8;border-radius:10px;padding:12px 14px}
+html.dark .panel{background:#24272c;border-color:#444}
+.tabs{display:flex;gap:4px;border-bottom:1px solid #ddd6c8;margin-bottom:8px}
+.tabs a{padding:6px 10px;text-decoration:none;color:#555;border-bottom:2px solid transparent}
+.tabs a.on{color:#222;border-color:#2f6f3e;font-weight:700}
+html.dark .tabs a{color:#aaa}
+html.dark .tabs a.on{color:#e6e6e6}
+.chatmsg{margin:8px 0}
+.chatmsg.me{text-align:right}
+.chatmsg .bubble{display:inline-block;background:#2f6f3e;color:#fff;border-radius:12px;padding:8px 12px;max-width:80%;text-align:left}
+.chatmsg .bubble.agent{background:#fff;color:#222;border:1px solid #ddd6c8}
+html.dark .chatmsg .bubble.agent{background:#24272c;color:#e6e6e6;border-color:#444}
+.composer{margin-top:12px}
+.composer textarea{width:100%;min-height:56px}
+.settingsnav{list-style:none;padding:0;margin:0 0 16px}
+.settingsnav li{margin:2px 0}
+.settingsnav a.on{font-weight:700}
+.chip{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;font-weight:700;background:#eceae6;color:#555}
+.chip.green{background:#dcf2e3;color:#1d5c2e}
+.chip.amber{background:#fdf0d3;color:#7a5200}
+.chip.red{background:#fbe3e1;color:#8c1d18}
 </style>"""
 
 
@@ -1313,13 +1549,51 @@ class _Handler(BaseHTTPRequestHandler):
         The redirect never carries a token: the browser is already
         authenticated by its session cookie (R-013).
         """
+        self._after_post_to("/", payload)
+
+    def _after_post_to(self, location: str, payload: dict) -> None:
+        """Like _after_post, but the browser redirects to `location`."""
         if self._wants_html():
             self.send_response(303)
-            self.send_header("Location", "/")
+            self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
         else:
             self._send_json(200, payload)
+
+    def _theme_dark(self) -> bool:
+        """True when the browser's `theme` cookie says dark (ADR-017)."""
+        raw = self.headers.get("Cookie") or ""
+        try:
+            cookie = SimpleCookie()
+            cookie.load(raw)
+        except Exception:
+            return False
+        morsel = cookie.get("theme")
+        return morsel is not None and morsel.value == "dark"
+
+    def _html_open(self) -> str:
+        """The <html> tag, with class="dark" when the theme says so."""
+        return '<html class="dark">' if self._theme_dark() else "<html>"
+
+    def _error_page(self, status: int, message: str, back: str = "/") -> None:
+        """A rendered error page (browsers) or JSON (API clients).
+
+        Bad input is a 400, never a 500; a down policyd/daemon is a
+        503. The message names the failure, never a secret or token.
+        """
+        if self._wants_html():
+            esc = html.escape
+            body = ("<!DOCTYPE html>\n" + self._html_open()
+                    + "<head><meta charset=\"utf-8\"><title>OpenCobot — "
+                    "error</title>" + _PAGE_CSS + "</head>\n<body>"
+                    + f"<h1>Something went wrong</h1>"
+                    + f"<p>{esc(message)}</p>"
+                    + f"<p><a href=\"{esc(back)}\">Back</a></p>"
+                    + "</body></html>")
+            self._send_html(status, body)
+        else:
+            self._send_json(status, {"ok": False, "error": message})
 
     def _unauthorized(self, query: dict) -> None:
         if self.path.split("?")[0] == "/" and self.command == "GET":
@@ -1362,6 +1636,29 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/runs":
                 self._send_json(200, {"ok": True,
                                       "runs": self.backend.runs()})
+            elif path == "/settings":
+                section = query.get("section", ["general"])[0]
+                self._send_html(200, self._settings_page(section))
+            elif path == "/api/memory/export":
+                self._send_json(200, {"ok": True,
+                                      "keys": self._memory_export()},
+                                [("Content-Disposition",
+                                  'attachment; filename="memory-export.json"')])
+            elif path == "/api/diagnostics":
+                bundle = self._diagnostics_bundle()
+                self._send(200, bundle.encode("utf-8"), "text/plain",
+                           [("Content-Disposition",
+                             'attachment; filename="diagnostics.txt"')])
+            elif path.startswith("/runs/"):
+                run_id = urllib.parse.unquote(path[len("/runs/"):])
+                if not run_id or "/" in run_id:
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                run = self._find_run(run_id)
+                if run is None:
+                    self._error_page(404, f"no run: {run_id}")
+                    return
+                self._send_html(200, self._run_page(run_id, run))
             elif path == "/api/benchmark":
                 provider = query.get("provider", [None])[0]
                 try:
@@ -1470,7 +1767,46 @@ class _Handler(BaseHTTPRequestHandler):
             self._unauthorized(query)
             return
         try:
-            if path == "/api/readonly":
+            if path == "/chat":
+                self._handle_chat(body)
+            elif path == "/api/approvals/decide":
+                self._handle_decide(body)
+            elif path == "/api/runs/stop":
+                reply = self.backend._daemon_request("orchestrator_stop")
+                if reply is None:
+                    self._error_page(503, "daemon unreachable: "
+                                          "could not stop the run")
+                    return
+                if not reply.get("ok"):
+                    self._error_page(503, "daemon could not stop the run: "
+                                          + str(reply.get("error") or "unknown error"))
+                    return
+                self._after_post_to("/", {"ok": True, "stopped": reply.get("stopped", [])})
+            elif path.startswith("/api/runs/") and path.endswith("/stop"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) != 4 or parts[3] != "stop":
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                run_id = urllib.parse.unquote(parts[2])
+                if not run_id:
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                reply = self.backend._daemon_request(
+                    "orchestrator_stop", run_id=run_id)
+                if reply is None:
+                    self._error_page(503, "daemon unreachable: "
+                                          "could not stop the run")
+                    return
+                if not reply.get("ok"):
+                    self._error_page(503, "daemon could not stop the run: "
+                                          + str(reply.get("error") or "unknown error"))
+                    return
+                self._after_post_to(
+                    f"/runs/{urllib.parse.quote(run_id)}",
+                    {"ok": True, "stopped": reply.get("stopped", [])})
+            elif path.startswith("/settings/"):
+                self._handle_settings_post(path[len("/settings/"):], body)
+            elif path == "/api/readonly":
                 raw = body.get("enabled", body.get("readonly"))
                 if isinstance(raw, str):
                     raw = raw.strip().lower() in ("1", "true", "yes", "on")
@@ -1660,9 +1996,10 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 self._after_post({"ok": True, "orchestrator": result})
             elif path == "/api/gateway/providers":
-                # Add a cloud model. The API key, when pasted, goes
-                # to the 0600 key file only -- it is never part of
-                # the entry, the response, or any log line.
+                # Add a cloud model. ADR-017 retires the ADR-013 UI
+                # key opt-in: a pasted api_key is ALWAYS rejected by
+                # add_provider (400) -- it never reaches a key file,
+                # the entry, the response or any log line.
                 entry: dict = {}
                 for field in ("name", "kind", "base_url", "model",
                               "egress", "api_key_env"):
@@ -1776,7 +2113,581 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(500, {"ok": False, "error": f"handler error: {exc}"})
 
+    # -- web UI v4 handlers (ADR-017) ------------------------------------
+    _SETTINGS_SECTIONS = ("general", "workspaces", "models", "tools",
+                          "safety", "approvals", "audit", "memory",
+                          "system", "advanced")
+
+    def _settings_redirect(self, section: str, payload: dict) -> None:
+        """Browser form posts redirect back to their Settings section."""
+        self._after_post_to(f"/settings?section={section}", payload)
+
+    def _audit_or_error(self, action: str, details: dict) -> bool:
+        """Record a Settings change; False (error page sent) on failure."""
+        try:
+            self.backend.record_settings_change(action, details)
+        except Exception as exc:
+            self._error_page(
+                503, "policyd is down: the change could not be audited "
+                     f"({exc}) -- nothing further was written")
+            return False
+        return True
+
+    def _handle_chat(self, body: dict) -> None:
+        """POST /chat: validate, mint a run token, start an async run.
+
+        The minted token is never rendered anywhere; a failed start
+        renders an error page naming the failure (never the token).
+        """
+        from policy.client import PolicyUnavailable  # lazy
+
+        message = body.get("message")
+        if not isinstance(message, str) or not message.strip():
+            self._error_page(400, "Chat needs a message: tell the agent "
+                                  "what to do.")
+            return
+        message = message.strip()
+        workspace = body.get("workspace")
+        if not isinstance(workspace, str) or not workspace.strip():
+            workspace = os.getcwd()
+        else:
+            workspace = workspace.strip()
+        allowed = {os.path.normpath(w)
+                   for w in self.backend.allowed_workspaces()}
+        if os.path.normpath(workspace) not in allowed:
+            self._error_page(400, f"workspace {workspace!r} is not an "
+                                  "allowed workspace (see Settings > "
+                                  "Workspaces)")
+            return
+        model = body.get("model")
+        if model is None or (isinstance(model, str) and not model.strip()):
+            model = "auto"
+        elif isinstance(model, str):
+            model = model.strip()
+        else:
+            self._error_page(400, "model must be a provider name or 'auto'")
+            return
+        # The model choice is validated against the registry; the
+        # runner op (orchestrator_run_async) takes no model field, so
+        # the daemon's planner/workers config decides the model.
+        if model != "auto" and model not in {
+                p["name"] for p in self.backend.providers()}:
+            self._error_page(400, f"unknown model/provider: {model!r}")
+            return
+        mode = body.get("mode")
+        if mode is None or (isinstance(mode, str) and not mode.strip()):
+            mode = self.backend.get_ui_settings().get("default_mode", "ask")
+        elif isinstance(mode, str):
+            mode = mode.strip()
+        else:
+            self._error_page(400, "mode must be look, ask or every")
+            return
+        if mode not in ("look", "ask", "every"):
+            self._error_page(400, "mode must be look, ask or every")
+            return
+        try:
+            status = self.backend.status()
+        except Exception:
+            status = {}
+        if status.get("killed"):
+            self._error_page(403, "The agent is stopped: the kill switch "
+                                  "is on. Turn it off in Settings > Safety "
+                                  "to run a chat.")
+            return
+        if status.get("readonly"):
+            self._error_page(403, "The agent is read-only: read-only mode "
+                                  "is on. Turn it off in Settings > Safety "
+                                  "to run a chat that changes things.")
+            return
+        sensitivity = ("secret" if self.backend.get_ui_settings().get(
+            "ask_before_online") else "public")
+        tool_names = [t.get("name") for t in self.backend.tools()
+                      if isinstance(t, dict) and t.get("name")]
+        try:
+            token = self.backend.issue_token(
+                scope_folders=[workspace], tools=tool_names,
+                duration_seconds=3600, network=False)
+        except PolicyUnavailable:
+            self._error_page(503, "policyd is down: could not mint a run "
+                                  "token")
+            return
+        except Exception as exc:
+            self._error_page(503, f"could not mint a run token: {exc}")
+            return
+        project = os.path.basename(os.path.normpath(workspace)) or workspace
+        reply = self.backend._daemon_request(
+            "orchestrator_run_async", task=message, sensitivity=sensitivity,
+            mode=mode, token=token, workspace=workspace, project=project)
+        if reply is None:
+            self._error_page(503, "daemon unreachable: the run could not "
+                                  "be started")
+            return
+        if not reply.get("ok"):
+            self._error_page(503, "daemon could not start the run: "
+                                  + str(reply.get("error") or "unknown error"))
+            return
+        run_id = reply.get("run_id")
+        if not run_id:
+            self._error_page(503, "daemon started a run but returned no "
+                                  "run id")
+            return
+        if self._wants_html():
+            self.send_response(303)
+            self.send_header(
+                "Location",
+                f"/runs/{urllib.parse.quote(str(run_id))}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self._send_json(200, {"ok": True, "run_id": run_id})
+
+    def _handle_decide(self, body: dict) -> None:
+        """POST /api/approvals/decide: the ONE exact-action decide path.
+
+        Approve mints the identical approval the chat path mints
+        (approve_with_hash); deny revokes a live approval for the
+        exact call first, then records the denial. Bad input is a
+        400, never a 500. Redirects (303) to `next`, a same-site
+        path (default "/").
+        """
+        from policy.client import PolicyError, PolicyUnavailable  # lazy
+
+        token_id = body.get("token_id")
+        tool_name = body.get("tool_name")
+        arg_hash = body.get("arg_hash")
+        decision = body.get("decision")
+        nxt = body.get("next") or "/"
+        if not (isinstance(token_id, str) and token_id.strip()
+                and isinstance(tool_name, str) and tool_name.strip()):
+            self._error_page(400, "decide needs token_id and tool_name")
+            return
+        if not _is_hex_hash(arg_hash):
+            self._error_page(400, "arg_hash must be a 64-character "
+                                  "lowercase hex digest")
+            return
+        if decision not in ("approve", "deny"):
+            self._error_page(400, "decision must be approve or deny")
+            return
+        level_raw = body.get("level")
+        try:
+            level = (int(level_raw) if level_raw is not None
+                     else self.backend._tool_level(tool_name.strip()))
+        except (TypeError, ValueError):
+            self._error_page(400, "level must be a number")
+            return
+        if not (isinstance(nxt, str) and nxt.startswith("/")
+                and not nxt.startswith("//")):
+            nxt = "/"
+        token_id = token_id.strip()
+        tool_name = tool_name.strip()
+        details = {"token_id": token_id, "tool": tool_name, "level": level}
+        try:
+            if decision == "approve":
+                new_id = self.backend.approve_with_hash(
+                    token_id, tool_name, level, arg_hash, 600)
+                if not self._audit_or_error("approval_granted", details):
+                    return
+                payload = {"ok": True, "approval_id": new_id,
+                           "decision": "approve"}
+            else:
+                # Revoke a live approval for this exact call first.
+                for approval in self.backend.approvals():
+                    try:
+                        matches = (
+                            str(approval.get("token_id")) == token_id
+                            and str(approval.get("tool_name")) == tool_name
+                            and int(approval.get("level")) == level
+                            and str(approval.get("arg_hash")) == arg_hash)
+                    except (TypeError, ValueError):
+                        continue
+                    if matches:
+                        try:
+                            self.backend.revoke_approval(
+                                str(approval.get("id")))
+                        except Exception:
+                            pass
+                        break
+                self.backend.deny_request(token_id, tool_name, level,
+                                          arg_hash)
+                if not self._audit_or_error("approval_denied", details):
+                    return
+                payload = {"ok": True, "decision": "deny"}
+        except PolicyError as exc:
+            if "arg_hash" in str(exc):
+                self._error_page(400, str(exc))
+                return
+            raise
+        except PolicyUnavailable:
+            self._error_page(503, "policyd is down: the decision could "
+                                  "not be recorded")
+            return
+        self._after_post_to(nxt, payload)
+
+    def _handle_settings_post(self, action: str, body: dict) -> None:
+        """POST /settings/<action>: every Settings mutation (ADR-017).
+
+        Every successful POST calls record_settings_change (fail
+        closed when policyd is down: render an error, write nothing
+        more). Browser posts redirect back to their section; API
+        clients get JSON. The Safety kill/read-only switches are the
+        exception: they post to the existing /api/kill and
+        /api/readonly endpoints (already policyd-audited), not here.
+        """
+        section = body.get("section")
+        if not isinstance(section, str) \
+                or section not in self._SETTINGS_SECTIONS:
+            section = action.split("/")[0]
+            if section not in self._SETTINGS_SECTIONS:
+                section = "general"
+
+        def bad(message: str) -> None:
+            self._error_page(400, message,
+                             back=f"/settings?section={section}")
+
+        def unavailable(exc: Exception) -> None:
+            self._error_page(503, "policyd is down: the change could not "
+                                  f"be recorded ({exc})",
+                             back=f"/settings?section={section}")
+
+        try:
+            if action == "general":
+                theme = body.get("theme")
+                mode = body.get("default_mode")
+                if isinstance(theme, str) and theme in ("light", "dark"):
+                    # A browser cookie only -- no policy change, no audit.
+                    cookie = (f"theme={theme}; SameSite=Lax; Path=/; "
+                              f"Max-Age={365 * 24 * 3600}")
+                    if self._wants_html():
+                        self.send_response(303)
+                        self.send_header("Location",
+                                         "/settings?section=general")
+                        self.send_header("Set-Cookie", cookie)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self._send_json(200, {"ok": True, "theme": theme},
+                                        [("Set-Cookie", cookie)])
+                    return
+                if mode is None:
+                    bad("General needs a theme or a default_mode")
+                    return
+                if mode not in ("look", "ask", "every"):
+                    bad("default_mode must be look, ask or every")
+                    return
+                self.backend.set_ui_setting("default_mode", mode)
+                if not self._audit_or_error(
+                        "default_mode_changed", {"default_mode": mode}):
+                    return
+                self._settings_redirect(
+                    "general", {"ok": True, "default_mode": mode})
+                return
+            if action == "workspaces/add":
+                path = body.get("path")
+                access = body.get("access") or "read-only"
+                if not isinstance(path, str) or not path.strip():
+                    bad("a workspace needs a path")
+                    return
+                if access not in ("read-only", "read-write"):
+                    bad("workspace access must be read-only or read-write")
+                    return
+                self.backend.set_workspace(path.strip(), access)
+                if not self._audit_or_error(
+                        "workspace_added",
+                        {"path": path.strip(), "access": access}):
+                    return
+                self._settings_redirect(
+                    "workspaces", {"ok": True, "path": path.strip()})
+                return
+            if action == "workspaces/remove":
+                path = body.get("path")
+                if not isinstance(path, str) or not path.strip():
+                    bad("a workspace needs a path")
+                    return
+                if not self.backend.remove_workspace(path.strip()):
+                    bad(f"unknown workspace: {path.strip()}")
+                    return
+                if not self._audit_or_error(
+                        "workspace_removed", {"path": path.strip()}):
+                    return
+                self._settings_redirect(
+                    "workspaces", {"ok": True, "removed": path.strip()})
+                return
+            if action == "models/add":
+                # ADR-017 rule 4: no secret field is ever accepted here.
+                for field in ("api_key", "key", "secret", "token"):
+                    value = body.get(field)
+                    if isinstance(value, str) and value.strip():
+                        bad("pasting a key or secret into Settings is not "
+                            "allowed (ADR-017 rule 4): set the named env "
+                            "var instead")
+                        return
+                entry: dict = {}
+                for field in ("name", "kind", "base_url", "model",
+                              "egress", "api_key_env"):
+                    value = body.get(field)
+                    if isinstance(value, str) and value.strip():
+                        entry[field] = value.strip()
+                if "egress" not in entry:
+                    entry["egress"] = "cloud-backed"
+                if "name" not in entry:
+                    bad("a model needs a name")
+                    return
+                try:
+                    result = self.backend.add_provider(entry)
+                except ValueError as exc:
+                    bad(str(exc))
+                    return
+                if not self._audit_or_error(
+                        "provider_added", {"provider": entry["name"]}):
+                    return
+                self._settings_redirect(
+                    "models", {"ok": True, "provider": result["provider"]})
+                return
+            if action == "models/remove":
+                name = body.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    bad("a model needs a name")
+                    return
+                try:
+                    result = self.backend.remove_provider(name.strip())
+                except ValueError as exc:
+                    bad(str(exc))
+                    return
+                if not self._audit_or_error(
+                        "provider_removed", {"provider": name.strip()}):
+                    return
+                self._settings_redirect(
+                    "models", {"ok": True, "removed": result["removed"]})
+                return
+            if action == "models/orchestrator":
+                architect = body.get("architect")
+                if architect is None or (isinstance(architect, str)
+                                         and not architect.strip()):
+                    architect = None
+                elif isinstance(architect, str):
+                    architect = architect.strip()
+                else:
+                    bad("architect must be a provider name")
+                    return
+                workers_raw = body.get("workers", [])
+                if isinstance(workers_raw, str):
+                    workers = ([workers_raw.strip()]
+                               if workers_raw.strip() else [])
+                elif isinstance(workers_raw, list):
+                    workers = [str(w).strip() for w in workers_raw
+                               if str(w).strip()]
+                else:
+                    bad("workers must be provider names")
+                    return
+                try:
+                    result = self.backend.set_orchestrator_config(
+                        architect, workers)
+                except ValueError as exc:
+                    bad(str(exc))
+                    return
+                if not self._audit_or_error(
+                        "orchestrator_config_changed",
+                        {"architect": architect, "workers": workers}):
+                    return
+                self._settings_redirect(
+                    "models", {"ok": True, "orchestrator": result})
+                return
+            if action == "models/ask-online":
+                raw = body.get("ask_before_online")
+                if isinstance(raw, str):
+                    value = raw.strip().lower() in ("1", "true", "yes", "on")
+                elif isinstance(raw, bool):
+                    value = raw
+                else:
+                    bad("ask_before_online must be true or false")
+                    return
+                self.backend.set_ui_setting("ask_before_online", value)
+                if not self._audit_or_error(
+                        "ask_before_online_changed",
+                        {"ask_before_online": value}):
+                    return
+                self._settings_redirect(
+                    "models", {"ok": True, "ask_before_online": value})
+                return
+            if action == "tools/toggle":
+                tool = body.get("tool")
+                if not isinstance(tool, str) or not tool.strip():
+                    bad("a tool toggle needs a tool name")
+                    return
+                tool = tool.strip()
+                known = {t.get("name") for t in self.backend.tools()
+                         if isinstance(t, dict)}
+                if tool not in known:
+                    bad(f"unknown tool: {tool}")
+                    return
+                raw = body.get("disabled")
+                if isinstance(raw, str):
+                    disabled = raw.strip().lower() in (
+                        "1", "true", "yes", "on")
+                elif isinstance(raw, bool):
+                    disabled = raw
+                else:
+                    bad("a tool toggle needs disabled: 0 or 1")
+                    return
+                # Restriction-only (ADR-017 rule 2): never trust the
+                # form -- the registered level decides, not the
+                # request. Enabling a level-4 tool, or carrying a
+                # level above the registered one, is a 400 with
+                # nothing written.
+                registered = self.backend._tool_level(tool)
+                level_raw = body.get("level")
+                if level_raw is not None:
+                    try:
+                        forged = int(level_raw)
+                    except (TypeError, ValueError):
+                        bad("level must be a number")
+                        return
+                    if forged > registered:
+                        bad(f"level {forged} is above the registered "
+                            f"level {registered} for {tool}")
+                        return
+                if not disabled and registered >= 4 \
+                        and tool in self.backend.list_disabled_tools():
+                    bad(f"cannot turn on {tool}: level {registered} "
+                        "tools are blocked by policy")
+                    return
+                self.backend.set_tool_disabled(tool, disabled)
+                if not self._audit_or_error(
+                        "tool_disabled_changed",
+                        {"tool": tool, "disabled": disabled}):
+                    return
+                self._settings_redirect(
+                    "tools", {"ok": True, "tool": tool, "disabled": disabled})
+                return
+            if action == "audit/verify":
+                try:
+                    result = self.backend.audit_verify()
+                    notice = ("Audit log verified: "
+                              f"valid={result.get('valid')}, "
+                              f"errors={result.get('errors') or []}.")
+                except Exception as exc:
+                    notice = f"Audit verification failed: {exc}"
+                self._send_html(200, self._settings_page("audit",
+                                                         notice=notice))
+                return
+            if action == "memory/forget":
+                key = body.get("key")
+                if not isinstance(key, str) or not key.strip():
+                    bad("a memory key is needed to forget it")
+                    return
+                try:
+                    self.backend.forget_memory(key.strip())
+                except ValueError as exc:
+                    bad(str(exc))
+                    return
+                if not self._audit_or_error(
+                        "memory_forgotten", {"key": key.strip()}):
+                    return
+                self._settings_redirect(
+                    "memory", {"ok": True, "forgotten": key.strip()})
+                return
+            if action == "system/selfcheck":
+                try:
+                    result = self.backend.audit_verify()
+                    status = self.backend.status()
+                    notice = ("Self-check: audit log "
+                              f"valid={result.get('valid')}, "
+                              f"errors={result.get('errors') or []}; "
+                              "policyd reachable="
+                              f"{status.get('policyd_socket')}, "
+                              f"killed={status.get('killed')}, "
+                              f"readonly={status.get('readonly')}.")
+                except Exception as exc:
+                    notice = f"Self-check failed: {exc}"
+                self._send_html(200, self._settings_page("system",
+                                                         notice=notice))
+                return
+            if action == "advanced/diagnostics":
+                bundle = self._diagnostics_bundle()
+                self._send_html(200, self._settings_page(
+                    "advanced",
+                    notice="Diagnostics bundle generated "
+                           "(secrets redacted).",
+                    diagnostics=bundle))
+                return
+            if action == "advanced/reset":
+                # reset_settings() audits itself (settings_reset);
+                # it never touches workspaces or run records.
+                self.backend.reset_settings()
+                self._settings_redirect(
+                    "advanced", {"ok": True, "reset": True})
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+        except ValueError as exc:
+            bad(str(exc))
+        except Exception as exc:
+            unavailable(exc)
+
+    def _memory_value_summary(self, value) -> str:
+        """One short, redacted line summarising a Memory value."""
+        from core.cli_providers import redact_secrets  # lazy
+
+        if isinstance(value, dict):
+            title = value.get("title")
+            if isinstance(title, str) and title.strip():
+                text = title.strip()
+            else:
+                text = json.dumps(value, default=str)[:200]
+        elif isinstance(value, str):
+            text = value[:200]
+        else:
+            text = json.dumps(value, default=str)[:200]
+        return redact_secrets(text)
+
+    def _memory_export(self) -> dict:
+        """Memory keys for export, minus run records, redacted."""
+        from core.memory import Memory  # lazy
+
+        memory = Memory(self.backend.state_dir)
+        out = {}
+        for key in memory.list_keys():
+            if key.startswith("orchestrator:"):
+                continue
+            out[key] = self._memory_value_summary(memory.get(key))
+        return out
+
+    def _diagnostics_bundle(self) -> str:
+        """Redacted diagnostics: status + audit tail, no secrets."""
+        from core.cli_providers import redact_secrets  # lazy
+
+        try:
+            status = self.backend.status()
+        except Exception as exc:
+            status = {"error": str(exc)}
+        try:
+            audit_tail = self.backend.audit(limit=20)
+        except Exception:
+            audit_tail = []
+        text = ("OpenCobot diagnostics\n"
+                + json.dumps({"status": status, "audit_tail": audit_tail},
+                             indent=2, default=str))
+        return redact_secrets(text)
+
+    def _find_run(self, run_id: str) -> dict | None:
+        """One run record: live daemon status first, stored record next."""
+        reply = self.backend._daemon_request("orchestrator_status",
+                                             run_id=run_id)
+        if isinstance(reply, dict) and reply.get("ok"):
+            if isinstance(reply.get("run"), dict):
+                return reply["run"]
+            runs = reply.get("runs")
+            if isinstance(runs, list):
+                for item in runs:
+                    if isinstance(item, dict) \
+                            and str(item.get("run_id")) == run_id:
+                        return item
+        for stored in self.backend.runs():
+            if str(stored.get("run_id")) == run_id:
+                return stored
+        return None
+
     # -- status page ---------------------------------------------------
+    # -- status page (web UI v4: chat-first) ---------------------------
     def _status_page(self) -> str:
         status = self.backend.status()
         approvals = self.backend.approvals()
@@ -1795,120 +2706,178 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             runs = []
         try:
-            orch = self.backend.orchestrator_config()
+            ui_settings = self.backend.get_ui_settings()
         except Exception:
-            orch = {"architect": None, "workers": []}
+            ui_settings = {"default_mode": "ask", "ask_before_online": True}
+        try:
+            workspaces = self.backend.allowed_workspaces()
+        except Exception:
+            workspaces = [os.getcwd()]
         esc = html.escape
         cwd = os.getcwd()
+        split = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(split.query)
+        panel = query.get("panel", ["approvals"])[0]
+        if panel not in ("approvals", "changes"):
+            panel = "approvals"
 
         def pill(text: str, kind: str) -> str:
             return f'<span class="pill pill-{kind}">{esc(text)}</span>'
 
+        readonly = bool(status["readonly"])
+        killed = bool(status["killed"])
+        daemon = bool(status["daemon_running"])
+        policyd = bool(status["policyd_socket"])
+        if killed:
+            chip, chip_kind = "Stopped", "red"
+        elif pending:
+            chip, chip_kind = "Needs your OK", "amber"
+        else:
+            chip, chip_kind = "Idle", "green"
+        workspace_name = (os.path.basename(os.path.normpath(workspaces[0]))
+                          if workspaces else "opencobot")
+        default_mode = ui_settings.get("default_mode", "ask")
+        if default_mode not in ("look", "ask", "every"):
+            default_mode = "ask"
+
         parts: list[str] = []
-        parts.append("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
-                     "<title>OpenCobot — status</title>" + _PAGE_CSS + "</head>\n<body>")
+        parts.append("<!DOCTYPE html>\n" + self._html_open()
+                     + "<head><meta charset=\"utf-8\">"
+                     "<title>OpenCobot — status</title>" + _PAGE_CSS
+                     + "</head>\n<body>")
         parts.append("<h1>OpenCobot</h1>")
         parts.append("<p class=\"lede\">Your computer's control panel — "
                      "what the agent may do, what it is waiting on, and "
                      "what it did last. Everything here runs on this "
                      "machine only.</p>")
+        parts.append("<div class=\"layout\">")
 
-        # 1. Header + status cards -------------------------------------
-        readonly = bool(status["readonly"])
-        killed = bool(status["killed"])
-        daemon = bool(status["daemon_running"])
-        policyd = bool(status["policyd_socket"])
-        parts.append("<div class=\"cards\">")
-        parts.append("<div class=\"card\"><div class=\"label\">Agent "
-                     "(daemon)</div><div class=\"value\">"
-                     + pill("Running" if daemon else "Stopped",
-                            "green" if daemon else "red")
-                     + "</div></div>")
-        parts.append("<div class=\"card\"><div class=\"label\">Safety "
-                     "checker (policyd)</div><div class=\"value\">"
-                     + pill("Reachable" if policyd else "Down",
-                            "green" if policyd else "red")
-                     + "</div><div class=\"note\">"
-                     + ("Approvals go through policyd."
-                        if policyd else "Approvals cannot be recorded "
-                        "while policyd is down.")
-                     + "</div></div>")
-        parts.append("<div class=\"card\"><div class=\"label\">Read-only"
-                     "</div><div class=\"value\">"
-                     + pill("ON" if readonly else "OFF",
-                            "green" if readonly else "grey")
-                     + "</div><div class=\"note\">"
-                     + ("the agent can only look, not change"
-                        if readonly else "off — the agent may change "
-                        "things when allowed")
-                     + "</div></div>")
-        parts.append("<div class=\"card\"><div class=\"label\">Kill switch"
-                     "</div><div class=\"value\">"
-                     + pill("ON" if killed else "OFF",
-                            "red" if killed else "green")
-                     + "</div><div class=\"note\">"
-                     + ("everything is stopped until you turn this off"
-                        if killed else "the agent can work normally")
-                     + "</div></div>")
-        parts.append(f"<div class=\"card\"><div class=\"label\">Tools"
-                     f"</div><div class=\"value\">{status['tools']}</div>"
-                     f"</div>")
-        parts.append(f"<div class=\"card\"><div class=\"label\">Audit "
-                     f"entries</div><div class=\"value\">"
-                     f"{status['audit_entries']}</div></div>")
+        # Left sidebar: brand actions, workspaces, settings, status.
+        parts.append("<div class=\"sidebar\">")
+        parts.append("<p><a href=\"/\">＋ New chat</a></p>")
+        parts.append("<h3>Workspaces</h3><ul>")
+        for ws in workspaces:
+            name = os.path.basename(os.path.normpath(ws)) or ws
+            parts.append(f"<li><strong>{esc(name)}</strong><br>"
+                         f"<span class=\"muted\">{esc(ws)}</span></li>")
+        parts.append("</ul>")
+        parts.append("<p><a href=\"/settings\">⚙ Settings</a>"
+                     " &middot; <a href=\"/settings?section=models\">"
+                     "Models</a></p>")
+        parts.append("<p class=\"muted\">"
+                     + ("Local agent running" if daemon
+                        else "Local agent stopped")
+                     + f"<br>Read-only {'ON' if readonly else 'OFF'}"
+                     + f" &middot; Kill switch {'ON' if killed else 'OFF'}"
+                     + "<br>Policyd "
+                     + ("reachable" if policyd else "down")
+                     + "</p>")
         parts.append("</div>")
-        parts.append("<h2>Read-only</h2>")
-        parts.append("<form method=\"post\" action=\"/api/readonly\">"
-                     f"<input type=\"hidden\" name=\"enabled\" value=\""
-                     f"{'false' if readonly else 'true'}\">"
-                     f"<input type=\"submit\" value=\"Turn read-only "
-                     f"{'OFF' if readonly else 'ON'}\"></form>")
-        parts.append("<h2>Kill switch</h2>")
-        parts.append("<form method=\"post\" action=\"/api/kill\">"
-                     f"<input type=\"hidden\" name=\"killed\" value=\""
-                     f"{'false' if killed else 'true'}\">"
-                     f"<input type=\"submit\" value=\"Turn kill switch "
-                     f"{'OFF' if killed else 'ON'}\"></form>")
 
-        # 2. Waiting for you (approvals inbox) --------------------------
-        parts.append("<h2>Waiting for you</h2>")
-        parts.append("<p>If you do nothing, this stays blocked.</p>")
-        if not pending:
-            parts.append("<p>Nothing is waiting — the agent hasn't asked "
-                         "for anything.</p>")
-        for item in pending:
-            parts.append("<div class=\"box\">")
-            parts.append(f"<h3>The agent wants to run "
-                         f"<code>{esc(item['tool'])}</code></h3>")
-            parts.append(f"<p>Token: <code>{esc(item['token_id'])}</code>"
-                         f" &middot; Level {esc(str(item['level']))}"
-                         f" &middot; Asked: "
-                         f"{esc(_human_time(item.get('ts')))}"
-                         + (f"<br>Reason: {esc(str(item.get('reason', '')))}"
-                            if item.get("reason") else "")
-                         + f"<br>Call: <code>{esc(item['arg_hash'][:12])}"
-                         f"…</code> (argument fingerprint — the exact "
-                         f"call, not the arguments themselves)</p>")
-            parts.append("<form method=\"post\" "
-                         "action=\"/api/approvals/by-hash\">"
-                         f"<input type=\"hidden\" name=\"token_id\" "
-                         f"value=\"{esc(item['token_id'])}\">"
-                         f"<input type=\"hidden\" name=\"tool_name\" "
-                         f"value=\"{esc(item['tool'])}\">"
-                         f"<input type=\"hidden\" name=\"level\" "
-                         f"value=\"{esc(str(item['level']))}\">"
-                         f"<input type=\"hidden\" name=\"arg_hash\" "
-                         f"value=\"{esc(item['arg_hash'])}\">"
-                         "<input type=\"hidden\" name=\"duration_seconds\" "
-                         "value=\"600\">"
-                         "<input type=\"submit\" value=\"Approve this one "
-                         "call\"></form>")
-            parts.append("<p class=\"muted\">Approving allows this one "
-                         "call only, for 10 minutes. It does not approve "
-                         "the tool in general.</p>")
-            parts.append("</div>")
+        # Main chat column: header, recent runs, composer.
+        parts.append("<div class=\"chatcol\">")
+        parts.append("<p><strong>" + esc(workspace_name) + "</strong> "
+                     + pill(chip, chip_kind)
+                     + " <form method=\"post\" action=\"/api/runs/stop\" "
+                     "style=\"display:inline\">"
+                     "<input type=\"submit\" class=\"danger\" value=\"■ Stop\">"
+                     "</form></p>")
+        if not runs:
+            parts.append(f"<div class=\"box\"><h3>What should we do in "
+                         f"{esc(workspace_name)}?</h3>"
+                         "<p class=\"muted\">Ask the agent to do something "
+                         "— it will show its plan here, and risky steps "
+                         "wait for your OK.</p></div>")
+        for run in runs[:5]:
+            summary = run.get("summary") or {}
+            if not isinstance(summary, dict):
+                summary = {}
+            run_id = str(run.get("run_id") or "")
+            outcome = ("Finished" if summary.get("ok")
+                       else "Needs attention")
+            parts.append("<div class=\"chatmsg\"><div class=\"bubble agent\">"
+                         f"<strong>{esc(str(run.get('task') or ''))}</strong>"
+                         f"<br>{pill(outcome, 'green' if summary.get('ok') else 'amber')}"
+                         + (f" <a href=\"/runs/{urllib.parse.quote(run_id)}\">"
+                            f"View run</a>" if run_id else "")
+                         + "</div></div>")
+        parts.append("<div class=\"composer\"><form method=\"post\" "
+                     "action=\"/chat\">"
+                     "<label>Message<br><textarea name=\"message\" "
+                     "placeholder=\"Ask me to do something…\"></textarea>"
+                     "</label>")
+        ws_options = "".join(
+            f"<option value=\"{esc(w)}\">{esc(os.path.basename(os.path.normpath(w)) or w)}</option>"
+            for w in workspaces)
+        parts.append(f"<label>Workspace <select name=\"workspace\">"
+                     f"{ws_options}</select></label> ")
+        model_options = "<option value=\"auto\" selected>Auto (best available)</option>"
+        for provider in providers:
+            pname = str(provider.get("name", ""))
+            model_options += (f"<option value=\"{esc(pname)}\">"
+                              f"{esc(pname)}</option>")
+        parts.append(f"<label>Model <select name=\"model\">"
+                     f"{model_options}</select></label> ")
+        mode_options = "".join(
+            f"<option value=\"{m}\"{' selected' if m == default_mode else ''}>"
+            f"{ {'look': 'Look only', 'ask': 'Ask for risky things', 'every': 'Ask for every change'}[m] }</option>"
+            for m in ("look", "ask", "every"))
+        parts.append(f"<label>Mode <select name=\"mode\">"
+                     f"{mode_options}</select></label> "
+                     "<input type=\"submit\" value=\"Send\"></form></div>")
+        parts.append("</div>")
 
-        # 3. Tools -------------------------------------------------------
+        # Right panel: Approvals / Changes tabs (GET links).
+        parts.append("<div class=\"panel\">")
+        parts.append("<div class=\"tabs\">"
+                     f"<a href=\"/?panel=approvals\"{' class=\"on\"' if panel == 'approvals' else ''}>Approvals"
+                     + (f" ({len(pending)})" if pending else "")
+                     + "</a>"
+                     f"<a href=\"/?panel=changes\"{' class=\"on\"' if panel == 'changes' else ''}>Changes</a>"
+                     "</div>")
+        if panel == "approvals":
+            parts.append("<h2>Waiting for you</h2>")
+            parts.append("<p>If you do nothing, this stays blocked.</p>")
+            if not pending:
+                parts.append("<p>Nothing is waiting — the agent hasn't asked "
+                             "for anything.</p>")
+            for item in pending:
+                parts.append("<div class=\"box\">")
+                parts.append(f"<h3>The agent wants to run "
+                             f"<code>{esc(item['tool'])}</code></h3>")
+                parts.append(f"<p>Token: <code>{esc(item['token_id'])}</code>"
+                             f" &middot; Level {esc(str(item['level']))}"
+                             f" &middot; Asked: "
+                             f"{esc(_human_time(item.get('ts')))}"
+                             + (f"<br>Reason: {esc(str(item.get('reason', '')))}"
+                                if item.get("reason") else "")
+                             + f"<br>Call: <code>{esc(item['arg_hash'][:12])}"
+                             f"…</code> (argument fingerprint — the exact "
+                             f"call, not the arguments themselves)</p>")
+                parts.append(self._decide_forms(item, next_url="/"))
+                parts.append("<p class=\"muted\">Approving allows this one "
+                             "call only, for 10 minutes. It does not approve "
+                             "the tool in general.</p>")
+                parts.append("</div>")
+        else:
+            parts.append("<h2>Changes</h2>")
+            changed = []
+            for run in runs:
+                summary = run.get("summary") or {}
+                if isinstance(summary, dict):
+                    for path in summary.get("integrated") or []:
+                        changed.append((run.get("project") or "?",
+                                        str(path)))
+            if not changed:
+                parts.append("<p>No changes yet.</p>")
+            for project, path in changed[:20]:
+                parts.append(f"<p><code>{esc(path)}</code> "
+                             f"<span class=\"muted\">({esc(str(project))})"
+                             f"</span></p>")
+        parts.append("</div>")
+        parts.append("</div>")
+
+        # Tools (kept from v3: the L3 token forms live here).
         parts.append("<h2>Tools — what the agent can do</h2>")
         parts.append("<p>Approving does nothing on its own — the agent "
                      "needs the token shown after you approve.</p>")
@@ -1974,277 +2943,8 @@ class _Handler(BaseHTTPRequestHandler):
         parts.append("<table><tr><th>Tool</th><th>Level</th>"
                      "<th>What it does</th><th>Approval</th></tr>"
                      + "".join(tool_rows) + "</table>")
-        parts.append("<h2>Approve a tool</h2>")
-        parts.append("<p class=\"muted\">Manual form, for odd cases — "
-                     "the tool forms above are the usual way.</p>")
-        parts.append("<form method=\"post\" "
-                     "action=\"/api/approvals/new/approve\">"
-                     "<label>Token id: <input name=\"token_id\" size=\"40\">"
-                     "</label>"
-                     "<label>Tool: <input name=\"tool_name\" size=\"20\">"
-                     "</label>"
-                     "<label>Level: <input name=\"level\" size=\"3\"></label>"
-                     "<label>Args (JSON): <input name=\"args\" size=\"40\" "
-                     "value=\"{}\"></label>"
-                     "<input type=\"submit\" value=\"Approve\"></form>")
 
-        # 4. Models -------------------------------------------------------
-        parts.append("<h2>Models</h2>")
-        # ADR-013 opt-in (audit PR3): while it is off, the gateway
-        # does not read key files and the key-paste field below is
-        # disabled, so the page must not tell the user to paste one.
-        from core.key_store import ui_key_storage_opted_in  # lazy
-
-        key_optin = ui_key_storage_opted_in()
-        if not providers:
-            parts.append("<p>(no providers configured)</p>")
-        for provider in providers:
-            name = str(provider.get("name", ""))
-            local = bool(provider.get("local"))
-            reachable = bool(provider.get("reachable"))
-            key_status = str(provider.get("key_status", "missing"))
-            key_text = {
-                "local": "No key needed — runs on this machine",
-                "env": "Key from environment variable",
-                "stored": "Key stored on this machine",
-                "missing": ("No key — set the env var or paste one below"
-                            if key_optin else
-                            "No key — set the env var "
-                            "(pasting a key is disabled, see below)"),
-            }.get(key_status, key_status)
-            key_kind = "amber" if key_status == "missing" else "green"
-            daily = provider.get("daily_usage", 0)
-            monthly = provider.get("monthly_usage", 0)
-            daily_limit = provider.get("daily_limit")
-            monthly_limit = provider.get("monthly_limit")
-            daily_label = ("no limit" if daily_limit is None
-                           else str(daily_limit))
-            monthly_label = ("no limit" if monthly_limit is None
-                             else str(monthly_limit))
-            roles = provider.get("roles") or []
-            parts.append("<div class=\"box\">")
-            parts.append(f"<h3><code>{esc(name)}</code> "
-                         + pill("local" if local else "cloud",
-                                "green" if local else "grey")
-                         + " "
-                         + pill("Reachable" if reachable else "Not reachable",
-                                "green" if reachable else "red")
-                         + "</h3>")
-            parts.append(f"<p>Model: <code>{esc(str(provider.get('model', '')))}</code>"
-                         f" &middot; Kind: {esc(str(provider.get('kind', '')))}"
-                         f" &middot; {esc(str(provider.get('egress', '')))}"
-                         f"<br>Used today: {esc(str(daily))} / {esc(daily_label)}"
-                         f" &middot; Used this month: {esc(str(monthly))} / "
-                         f"{esc(monthly_label)}"
-                         f"<br>Used by: {esc(', '.join(str(r) for r in roles)) if roles else '—'}"
-                         f"<br>Key: {pill(key_text, key_kind)}</p>")
-            parts.append("</div>")
-        current_architect = orch.get("architect")
-        current_workers = orch.get("workers") or []
-        parts.append("<h3>Planner + workers</h3>")
-        parts.append("<p>Current planner (architect): "
-                     f"<strong>{esc(str(current_architect)) if current_architect else '— none —'}</strong>"
-                     f" &middot; Current workers: "
-                     f"<strong>{esc(', '.join(str(w) for w in current_workers)) if current_workers else '— none —'}</strong></p>")
-        options = ["<option value=\"\">— no planner —</option>"]
-        for provider in providers:
-            pname = str(provider.get("name", ""))
-            selected = (" selected"
-                        if pname == current_architect else "")
-            options.append(f"<option value=\"{esc(pname)}\"{selected}>"
-                           f"{esc(pname)}</option>")
-        checks = []
-        for provider in providers:
-            pname = str(provider.get("name", ""))
-            checked = (" checked" if pname in current_workers else "")
-            checks.append(f"<label><input type=\"checkbox\" "
-                          f"name=\"workers\" value=\"{esc(pname)}\"{checked}> "
-                          f"{esc(pname)}</label>")
-        parts.append("<form method=\"post\" "
-                     "action=\"/api/gateway/orchestrator\">"
-                     "<label>The planner — strongest model recommended"
-                     "<br><select name=\"architect\">"
-                     + "".join(options) + "</select></label>"
-                     + "".join(checks)
-                     + "<input type=\"submit\" value=\"Save planner + "
-                     "workers\"></form>")
-        parts.append("<h3>Add a cloud model</h3>")
-        # ADR-013 opt-in (audit PR3): the key-paste field is disabled
-        # with a visible warning while the opt-in is off (the
-        # default). The backend refuses a pasted key anyway
-        # (add_provider raises), so disabling the field is the honest
-        # UI face of the same gate, not the gate itself.
-        if key_optin:
-            key_field = ("<label>API key <input type=\"password\" "
-                         "name=\"api_key\" size=\"40\"></label>")
-            key_note = ("<p class=\"muted\">Prefer the env-var way: set "
-                        "<code>OMNIROUTER_API_KEY</code> (or your "
-                        "provider's var) before starting the daemon, then "
-                        "restart it. If you paste a key here instead, it "
-                        "is stored in a 0600 file on this machine only and "
-                        "never shown again. That file storage is NOT the "
-                        "OS keychain (ADR-013 is still Proposed) — it is "
-                        "enabled here only because the "
-                        "<code>OPENCOBOT_ALLOW_UI_KEY_STORAGE</code> "
-                        "opt-in is on.</p>")
-        else:
-            key_field = ("<label>API key <input type=\"password\" "
-                         "name=\"api_key\" size=\"40\" disabled></label>")
-            key_note = ("<p class=\"muted\">Pasting an API key is "
-                        "disabled: storing keys in a file (ADR-013) is "
-                        "still Proposed and conflicts with SECURITY.md "
-                        "invariant 6 — secrets live only in the OS "
-                        "keychain. Until the maintainer accepts ADR-013, "
-                        "set the provider's env var before starting the "
-                        "daemon instead. To opt into file key storage, "
-                        "start the daemon/UI with "
-                        "<code>OPENCOBOT_ALLOW_UI_KEY_STORAGE=1</code>.</p>")
-        parts.append("<form method=\"post\" "
-                     "action=\"/api/gateway/providers\">"
-                     "<label>Name <input name=\"name\" size=\"30\"></label>"
-                     "<label>Kind <input name=\"kind\" size=\"30\" "
-                     "placeholder=\"openai-compatible\"></label>"
-                     "<label>Base URL <input name=\"base_url\" size=\"40\">"
-                     "</label>"
-                     "<label>Model <input name=\"model\" size=\"30\"></label>"
-                     "<label>Egress <select name=\"egress\">"
-                     "<option value=\"cloud-backed\" selected>"
-                     "cloud-backed</option>"
-                     "<option value=\"local-only\">local-only</option>"
-                     "</select></label>"
-                     "<label>API key env var <input name=\"api_key_env\" "
-                     "size=\"30\" placeholder=\"OMNIROUTER_API_KEY\">"
-                     "</label>"
-                     + key_field
-                     + key_note
-                     + "<input type=\"submit\" value=\"Add model\"></form>")
-        parts.append("<h3>Benchmark</h3>")
-        bench_options = "".join(
-            f"<option value=\"{esc(str(p.get('name', '')))}\">"
-            f"{esc(str(p.get('name', '')))}</option>"
-            for p in providers)
-        parts.append("<form method=\"get\" action=\"/api/benchmark\">"
-                     "<label>Provider <select name=\"provider\">"
-                     + bench_options + "</select></label>"
-                     "<input type=\"submit\" value=\"Run benchmark\"></form>"
-                     "<p class=\"muted\">Runs against the live model — "
-                     "it takes a little while, and never runs on page "
-                     "load.</p>")
-
-        # 5. Activity feed + approvals table -----------------------------
-        parts.append("<h2>Activity</h2>")
-        tool_desc = {str(t.get("name", "")): str(t.get("description", ""))
-                     for t in tools}
-        feed = [e for e in entries if e.get("type") == "tool_call"]
-        feed = feed[-10:]
-        if not feed:
-            parts.append("<p>No tool calls yet.</p>")
-        else:
-            parts.append("<ul class=\"feed\">")
-            for entry in reversed(feed):
-                tool = str(entry.get("tool", ""))
-                decision = entry.get("decision") or {}
-                if not isinstance(decision, dict):
-                    decision = {}
-                allowed = bool(decision.get("allowed"))
-                reason = str(decision.get("reason", ""))
-                needs = bool(decision.get("needs_approval"))
-                ok = bool(entry.get("ok"))
-                verified = bool(entry.get("verified"))
-                if allowed:
-                    sentence = f"Ran <code>{esc(tool)}</code> — allowed"
-                    sentence += (", verified" if verified
-                                 else ", not verified")
-                    if not ok:
-                        sentence += ", but the run failed"
-                else:
-                    sentence = f"Tried <code>{esc(tool)}</code> — denied"
-                    if needs:
-                        sentence += ", needs approval"
-                    elif reason:
-                        sentence += f" — {esc(reason)}"
-                desc = tool_desc.get(tool, "")
-                parts.append("<li>" + sentence
-                             + (f" <span class=\"muted\">({esc(desc)})</span>"
-                                if desc else "")
-                             + f" <span class=\"muted\">"
-                             f"{esc(_human_time(entry.get('ts')))}</span>"
-                             "</li>")
-            parts.append("</ul>")
-        parts.append("<h2>Approvals</h2>")
-        approval_rows = []
-        for a in approvals:
-            approval_rows.append(
-                f"<tr><td><code>{esc(str(a.get('tool_name', '')))}</code>"
-                f"</td><td>L{esc(str(a.get('level', '')))}</td>"
-                f"<td><code>{esc(str(a.get('token_id', '')))}</code></td>"
-                f"<td>Covers one call to "
-                f"<code>{esc(str(a.get('tool_name', '')))}</code> "
-                f"(call <code>{esc(str(a.get('arg_hash', ''))[:12])}</code>)"
-                f"</td><td>{esc(_expiry_label(a.get('expires_at')))}</td>"
-                f"<td><form method=\"post\" action=\"/api/approvals/"
-                f"{esc(str(a.get('id', '')))}/deny\">"
-                "<input type=\"submit\" class=\"danger\" value=\"Deny / "
-                "revoke\"></form></td></tr>")
-        parts.append("<table><tr><th>Tool</th><th>Level</th><th>Token</th>"
-                     "<th>What it covers</th><th>Expires</th><th></th></tr>"
-                     + ("".join(approval_rows)
-                        if approval_rows
-                        else "<tr><td colspan=\"6\">(no approvals)</td></tr>")
-                     + "</table>")
-
-        # 6. Last run ------------------------------------------------------
-        parts.append("<h2>Last run</h2>")
-        if not runs:
-            parts.append("<p>No runs yet.</p>")
-        else:
-            seen_projects: set[str] = set()
-            for run in runs:
-                project = str(run.get("project") or "?")
-                if project in seen_projects:
-                    continue
-                seen_projects.add(project)
-                summary = run.get("summary") or {}
-                if not isinstance(summary, dict):
-                    summary = {}
-                run_id = str(run.get("run_id") or "")
-                queued = summary.get("queued") or []
-                parts.append("<div class=\"box\">")
-                parts.append(f"<h3>{esc(project)}</h3>")
-                parts.append(f"<p>{esc(str(run.get('task') or ''))}"
-                             f"<br>Run: <code>{esc(run_id)}</code>"
-                             f" &middot; {esc(_human_time(run.get('ts')))}"
-                             f" &middot; "
-                             + pill("Finished" if summary.get("ok") else "Needs attention",
-                                    "green" if summary.get("ok") else "amber")
-                             + "</p>")
-                if summary.get("error"):
-                    parts.append(f"<p>{esc(str(summary['error']))}</p>")
-                subtasks = summary.get("subtasks") or []
-                if subtasks:
-                    parts.append("<ul>")
-                    for sub in subtasks:
-                        if not isinstance(sub, dict):
-                            continue
-                        title = str(sub.get("title") or "Untitled step")
-                        worker = str(sub.get("worker") or sub.get("provider_hint") or "—")
-                        sub_status = str(sub.get("status") or "—")
-                        detail = (sub.get("error") or sub.get("reason") or "")
-                        parts.append(f"<li><strong>{esc(title)}</strong> — "
-                                     f"{esc(worker)} — {esc(sub_status)}"
-                                     + (f" — {esc(str(detail))}"
-                                        if detail else "")
-                                     + "</li>")
-                    parts.append("</ul>")
-                if queued:
-                    parts.append("<form method=\"post\" action=\"/api/runs/"
-                                 + urllib.parse.quote(run_id)
-                                 + "/retry\">"
-                                 "<input type=\"submit\" value=\"Retry "
-                                 "queued parts\"></form>")
-                parts.append("</div>")
-
-        # 7. Footer ---------------------------------------------------------
+        # Footer.
         parts.append("<footer><p><a href=\"/api/status\">/api/status</a> "
                      "&middot; <a href=\"/api/tools\">/api/tools</a> "
                      "&middot; <a href=\"/api/approvals\">/api/approvals</a> "
@@ -2255,6 +2955,532 @@ class _Handler(BaseHTTPRequestHandler):
         parts.append("<form method=\"post\" action=\"/logout\">"
                      "<input type=\"submit\" value=\"Sign out\">"
                      "</form></footer>")
+        parts.append("</body></html>")
+        return "".join(parts)
+
+    def _decide_forms(self, item: dict, next_url: str = "/") -> str:
+        """Approve-once + Deny forms for one pending item (ADR-017).
+
+        Both post identical fields to the one decide endpoint
+        (/api/approvals/decide); only `decision` differs.
+        """
+        esc = html.escape
+        hidden = (
+            f"<input type=\"hidden\" name=\"token_id\" "
+            f"value=\"{esc(item['token_id'])}\">"
+            f"<input type=\"hidden\" name=\"tool_name\" "
+            f"value=\"{esc(item['tool'])}\">"
+            f"<input type=\"hidden\" name=\"level\" "
+            f"value=\"{esc(str(item['level']))}\">"
+            f"<input type=\"hidden\" name=\"arg_hash\" "
+            f"value=\"{esc(item['arg_hash'])}\">"
+            f"<input type=\"hidden\" name=\"next\" "
+            f"value=\"{esc(next_url)}\">")
+        return (
+            "<form method=\"post\" action=\"/api/approvals/decide\">"
+            + hidden
+            + "<input type=\"hidden\" name=\"decision\" value=\"approve\">"
+            "<input type=\"submit\" value=\"Approve once\"></form>"
+            "<form method=\"post\" action=\"/api/approvals/decide\">"
+            + hidden
+            + "<input type=\"hidden\" name=\"decision\" value=\"deny\">"
+            "<input type=\"submit\" class=\"danger\" value=\"Deny\"></form>")
+
+    # -- Settings page (web UI v4) ---------------------------------------
+    def _settings_page(self, section: str, notice: str | None = None,
+                       diagnostics: str | None = None) -> str:
+        if section not in self._SETTINGS_SECTIONS:
+            section = "general"
+        esc = html.escape
+        labels = {"general": "General", "workspaces": "Workspaces",
+                  "models": "Models", "tools": "Tools", "safety": "Safety",
+                  "approvals": "Approvals", "audit": "Activity log",
+                  "memory": "Memory", "system": "System health",
+                  "advanced": "Advanced"}
+        parts = ["<!DOCTYPE html>\n" + self._html_open()
+                 + "<head><meta charset=\"utf-8\">"
+                 "<title>OpenCobot — Settings</title>" + _PAGE_CSS
+                 + "</head>\n<body>"]
+        parts.append("<h1>Settings</h1>")
+        parts.append("<p><a href=\"/\">Back to chat</a></p>")
+        if notice:
+            parts.append(f"<div class=\"box\"><p>{esc(notice)}</p></div>")
+        parts.append("<div class=\"layout\"><div class=\"sidebar\">"
+                     "<ul class=\"settingsnav\">")
+        for key in self._SETTINGS_SECTIONS:
+            cls = " class=\"on\"" if key == section else ""
+            parts.append(f"<li><a href=\"/settings?section={key}\"{cls}>"
+                         f"{labels[key]}</a></li>")
+        parts.append("</ul></div>")
+        parts.append("<div class=\"chatcol\">")
+        parts.append(f"<h2>{labels[section]}</h2>")
+        parts.append(self._settings_section_body(section,
+                                                 diagnostics=diagnostics))
+        parts.append("</div></div></body></html>")
+        return "".join(parts)
+
+    def _always_blocked_html(self) -> str:
+        """The always-blocked list (policy.protected_paths), read-only."""
+        esc = html.escape
+        try:
+            from policy.protected_paths import protected_roots  # lazy
+
+            roots = protected_roots(self.backend.state_dir)
+        except Exception:
+            roots = []
+        items = "".join(f"<li><code>{esc(str(r))}</code></li>"
+                        for r in roots)
+        return ("<h3>Always blocked</h3><p class=\"muted\">These stay "
+                "blocked even inside an allowed folder.</p><ul>" + items
+                + "</ul>")
+
+    def _settings_section_body(self, section: str,
+                               diagnostics: str | None = None) -> str:
+        esc = html.escape
+        if section == "general":
+            dark = self._theme_dark()
+            try:
+                ui_settings = self.backend.get_ui_settings()
+            except Exception:
+                ui_settings = {"default_mode": "ask"}
+            default_mode = ui_settings.get("default_mode", "ask")
+            mode_options = "".join(
+                f"<option value=\"{m}\"{' selected' if m == default_mode else ''}>"
+                f"{ {'look': 'Look only', 'ask': 'Ask for risky things', 'every': 'Ask for every change'}[m] }</option>"
+                for m in ("look", "ask", "every"))
+            return (
+                "<div class=\"box\"><h3>Appearance</h3>"
+                "<p class=\"muted\">Light or dark.</p>"
+                "<form method=\"post\" action=\"/settings/general\">"
+                "<input type=\"hidden\" name=\"section\" value=\"general\">"
+                f"<label>Theme <select name=\"theme\">"
+                f"<option value=\"light\"{' selected' if not dark else ''}>Light</option>"
+                f"<option value=\"dark\"{' selected' if dark else ''}>Dark</option>"
+                "</select></label>"
+                "<input type=\"submit\" value=\"Save theme\"></form></div>"
+                "<div class=\"box\"><h3>How careful should the agent be?</h3>"
+                "<p class=\"muted\">Used for new chats. The safety policy "
+                "always applies.</p>"
+                "<form method=\"post\" action=\"/settings/general\">"
+                "<input type=\"hidden\" name=\"section\" value=\"general\">"
+                f"<label>Default mode <select name=\"default_mode\">"
+                f"{mode_options}</select></label>"
+                "<input type=\"submit\" value=\"Save default mode\">"
+                "</form></div>")
+        if section == "workspaces":
+            try:
+                workspaces = self.backend.list_workspaces()
+            except Exception:
+                workspaces = []
+            rows = []
+            for ws in workspaces:
+                path = str(ws.get("path", ""))
+                access = str(ws.get("access", ""))
+                rows.append(
+                    "<div class=\"box\"><p><strong>" + esc(path) + "</strong>"
+                    f" — {esc(access)}"
+                    "<form method=\"post\" action=\"/settings/workspaces/remove\">"
+                    "<input type=\"hidden\" name=\"section\" value=\"workspaces\">"
+                    f"<input type=\"hidden\" name=\"path\" value=\"{esc(path)}\">"
+                    "<input type=\"submit\" class=\"danger\" value=\"Remove\">"
+                    "</form></p></div>")
+            body = "".join(rows) or "<p>No workspaces stored yet.</p>"
+            body += (
+                "<div class=\"box\"><h3>Add a workspace</h3>"
+                "<form method=\"post\" action=\"/settings/workspaces/add\">"
+                "<input type=\"hidden\" name=\"section\" value=\"workspaces\">"
+                "<label>Folder path <input name=\"path\" size=\"40\"></label>"
+                "<label>Access <select name=\"access\">"
+                "<option value=\"read-only\">Read only</option>"
+                "<option value=\"read-write\">Read and write</option>"
+                "</select></label>"
+                "<input type=\"submit\" value=\"Add workspace\"></form>"
+                "<p class=\"muted\">New workspaces take effect after the "
+                "daemon restarts.</p></div>")
+            body += self._always_blocked_html()
+            return body
+        if section == "models":
+            try:
+                providers = self.backend.providers_enriched()
+            except Exception:
+                providers = []
+            try:
+                orch = self.backend.orchestrator_config()
+            except Exception:
+                orch = {"architect": None, "workers": []}
+            try:
+                ui_settings = self.backend.get_ui_settings()
+            except Exception:
+                ui_settings = {"ask_before_online": True}
+            ask_online = bool(ui_settings.get("ask_before_online", True))
+            body = ""
+            if not providers:
+                body += "<p>(no providers configured)</p>"
+            for provider in providers:
+                name = str(provider.get("name", ""))
+                body += (
+                    "<div class=\"box\"><h3><code>" + esc(name) + "</code>"
+                    + "</h3><p>Model: <code>"
+                    + esc(str(provider.get("model", ""))) + "</code>"
+                    f" &middot; Kind: {esc(str(provider.get('kind', '')))}"
+                    f" &middot; {esc(str(provider.get('egress', '')))}"
+                    f"<br>Reachable: {'yes' if provider.get('reachable') else 'no'}"
+                    f" &middot; Key: {esc(str(provider.get('key_status', '')))}"
+                    f"<br>Used by: {esc(', '.join(str(r) for r in provider.get('roles') or [])) if provider.get('roles') else '—'}"
+                    "</p>"
+                    "<form method=\"post\" action=\"/settings/models/remove\">"
+                    "<input type=\"hidden\" name=\"section\" value=\"models\">"
+                    f"<input type=\"hidden\" name=\"name\" value=\"{esc(name)}\">"
+                    "<input type=\"submit\" class=\"danger\" value=\"Remove\">"
+                    "</form></div>")
+            current_architect = orch.get("architect")
+            current_workers = orch.get("workers") or []
+            options = ["<option value=\"\">— no planner —</option>"]
+            for provider in providers:
+                pname = str(provider.get("name", ""))
+                selected = (" selected"
+                            if pname == current_architect else "")
+                options.append(f"<option value=\"{esc(pname)}\"{selected}>"
+                               f"{esc(pname)}</option>")
+            checks = []
+            for provider in providers:
+                pname = str(provider.get("name", ""))
+                checked = (" checked" if pname in current_workers else "")
+                checks.append(f"<label><input type=\"checkbox\" "
+                              f"name=\"workers\" value=\"{esc(pname)}\"{checked}> "
+                              f"{esc(pname)}</label>")
+            body += (
+                "<div class=\"box\"><h3>Planner + workers</h3>"
+                "<form method=\"post\" action=\"/settings/models/orchestrator\">"
+                "<input type=\"hidden\" name=\"section\" value=\"models\">"
+                "<label>The planner — strongest model recommended"
+                "<br><select name=\"architect\">"
+                + "".join(options) + "</select></label>"
+                + "".join(checks)
+                + "<input type=\"submit\" value=\"Save planner + "
+                "workers\"></form></div>")
+            body += (
+                "<div class=\"box\"><h3>Ask before sending task content "
+                "online</h3>"
+                "<p class=\"muted\">When on, chat runs are routed local-only "
+                "(sensitivity secret). Files marked Private never leave "
+                "this PC.</p>"
+                "<form method=\"post\" action=\"/settings/models/ask-online\">"
+                "<input type=\"hidden\" name=\"section\" value=\"models\">"
+                f"<input type=\"hidden\" name=\"ask_before_online\" "
+                f"value=\"{'false' if ask_online else 'true'}\">"
+                "<input type=\"submit\" value=\"Turn "
+                f"{'OFF' if ask_online else 'ON'}\"></form></div>")
+            # ADR-017 rule 4 retires ADR-013's UI key-entry opt-in: the
+            # add-model form has NO key field at all -- only
+            # api_key_env, the NAME of the env var holding the key.
+            # (The backend's key-carrying-entry rejection stays as
+            # defense in depth.) core/key_store.py is NOT deleted: the
+            # gateway still reads previously stored keys.
+            body += (
+                "<div class=\"box\"><h3>Add a model</h3>"
+                "<form method=\"post\" action=\"/settings/models/add\">"
+                "<input type=\"hidden\" name=\"section\" value=\"models\">"
+                "<label>Name <input name=\"name\" size=\"30\"></label>"
+                "<label>Kind <input name=\"kind\" size=\"30\" "
+                "placeholder=\"openai-compatible\"></label>"
+                "<label>Base URL <input name=\"base_url\" size=\"40\">"
+                "</label>"
+                "<label>Model <input name=\"model\" size=\"30\"></label>"
+                "<label>Egress <select name=\"egress\">"
+                "<option value=\"cloud-backed\" selected>"
+                "cloud-backed</option>"
+                "<option value=\"local-only\">local-only</option>"
+                "</select></label>"
+                "<label>Key variable name (not the key) "
+                "<input name=\"api_key_env\" size=\"30\" "
+                "placeholder=\"OMNIROUTER_API_KEY\"></label>"
+                "<p class=\"muted\">Keys live in your environment or "
+                "keychain. Never type a key here.</p>"
+                "<input type=\"submit\" value=\"Add model\"></form></div>")
+            return body
+        if section == "tools":
+            try:
+                disabled = set(self.backend.list_disabled_tools())
+            except Exception:
+                disabled = set()
+            rows = []
+            for tool in self.backend.tools():
+                name = str(tool.get("name", ""))
+                try:
+                    level_int = int(tool.get("level", 0))
+                except (TypeError, ValueError):
+                    level_int = 0
+                desc = str(tool.get("description", ""))
+                is_disabled = name in disabled
+                rows.append(
+                    "<div class=\"box\"><p><strong><code>" + esc(name)
+                    + "</code></strong> — Level " + esc(str(level_int))
+                    + f"<br><span class=\"muted\">{esc(desc)}</span>"
+                    + ("<br><strong>Turned off</strong>"
+                       if is_disabled else "")
+                    + "<form method=\"post\" action=\"/settings/tools/toggle\">"
+                    "<input type=\"hidden\" name=\"section\" value=\"tools\">"
+                    f"<input type=\"hidden\" name=\"tool\" value=\"{esc(name)}\">"
+                    f"<input type=\"hidden\" name=\"disabled\" value=\"{'0' if is_disabled else '1'}\">"
+                    "<input type=\"submit\" value=\"Turn "
+                    + ("on" if is_disabled else "off") + "\">"
+                    "</form></p></div>")
+            body = "".join(rows) or "<p>No tools registered.</p>"
+            body += ("<p class=\"muted\">Turning a tool off stops the agent "
+                     "from using it. You cannot turn a tool on beyond what "
+                     "the policy allows.</p>")
+            return body
+        if section == "safety":
+            try:
+                status = self.backend.status()
+            except Exception:
+                status = {"readonly": False, "killed": False}
+            readonly = bool(status.get("readonly"))
+            killed = bool(status.get("killed"))
+            body = (
+                "<div class=\"box\"><h3>Kill switch</h3>"
+                "<p class=\"muted\">Stops the agent and blocks all actions "
+                "until you release it.</p>"
+                "<form method=\"post\" action=\"/api/kill\">"
+                f"<input type=\"hidden\" name=\"killed\" value=\"{'false' if killed else 'true'}\">"
+                "<input type=\"submit\" class=\"danger\" value=\"Turn kill switch "
+                f"{'OFF' if killed else 'ON'}\"></form></div>"
+                "<div class=\"box\"><h3>Read-only mode</h3>"
+                "<p class=\"muted\">The agent can look but not change "
+                "anything.</p>"
+                "<form method=\"post\" action=\"/api/readonly\">"
+                f"<input type=\"hidden\" name=\"enabled\" value=\"{'false' if readonly else 'true'}\">"
+                "<input type=\"submit\" value=\"Turn read-only "
+                f"{'OFF' if readonly else 'ON'}\"></form></div>"
+                "<div class=\"box\"><h3>Approval lifetime</h3>"
+                "<p>10 min · fixed by policy</p>"
+                "<p class=\"muted\">Each approval covers one exact action.</p></div>"
+                "<div class=\"box\"><h3>Levels</h3>"
+                "<p>L0 read · L1 open apps · L2 edit files · L3 delete or "
+                "run commands (needs your OK) · L4 blocked.</p></div>")
+            body += self._always_blocked_html()
+            return body
+        if section == "approvals":
+            try:
+                pending = self.backend.pending_approvals()
+            except Exception:
+                pending = []
+            body = "<h3>Waiting</h3>"
+            if not pending:
+                body += "<p>Nothing waiting.</p>"
+            for item in pending:
+                body += (
+                    "<div class=\"box\"><p><strong><code>"
+                    + esc(item["tool"]) + "</code></strong>"
+                    f" — Level {esc(str(item['level']))}"
+                    f" &middot; Asked: {esc(_human_time(item.get('ts')))}"
+                    + "</p>"
+                    + self._decide_forms(
+                        item, next_url="/settings?section=approvals")
+                    + "</div>")
+            body += "<h3>History</h3>"
+            history = [e for e in self.backend.audit(limit=200)
+                       if e.get("type") == "settings_changed"
+                       and e.get("action") in ("approval_granted",
+                                               "approval_denied")]
+            history = list(reversed(history))
+            if not history:
+                body += "<p>No decisions yet.</p>"
+            for entry in history[:20]:
+                details = entry.get("details") or {}
+                if not isinstance(details, dict):
+                    details = {}
+                body += (
+                    "<p><strong>" + esc(str(entry.get("action", "")))
+                    + "</strong> — <code>"
+                    + esc(str(details.get("tool", ""))) + "</code>"
+                    f" &middot; {esc(_human_time(entry.get('ts')))}</p>")
+            return body
+        if section == "audit":
+            body = (
+                "<div class=\"box\">"
+                "<form method=\"post\" action=\"/settings/audit/verify\">"
+                "<input type=\"hidden\" name=\"section\" value=\"audit\">"
+                "<input type=\"submit\" value=\"Verify log\"></form> "
+                "<p><a href=\"/api/audit\">Export</a></p></div>")
+            entries = self.backend.audit(limit=100)
+            if not entries:
+                body += "<p>No audit entries yet.</p>"
+            body += "<ul class=\"feed\">"
+            for entry in reversed(entries):
+                body += ("<li><strong>" + esc(str(entry.get("type", "")))
+                         + "</strong>"
+                         + (f" — {esc(str(entry.get('action', '')))}"
+                            if entry.get("action") else "")
+                         + (f" — <code>{esc(str(entry.get('tool', '')))}</code>"
+                            if entry.get("tool") else "")
+                         + f" <span class=\"muted\">{esc(_human_time(entry.get('ts')))}</span>"
+                         + "</li>")
+            body += "</ul>"
+            return body
+        if section == "memory":
+            from core.memory import Memory  # lazy
+
+            memory = Memory(self.backend.state_dir)
+            keys = [k for k in memory.list_keys()
+                    if not k.startswith("orchestrator:")]
+            body = ""
+            if not keys:
+                body += "<p>No memories stored.</p>"
+            for key in keys:
+                summary = self._memory_value_summary(memory.get(key))
+                body += (
+                    "<div class=\"box\"><p><strong>" + esc(key) + "</strong>"
+                    f"<br><span class=\"muted\">{esc(summary)}</span>"
+                    "<form method=\"post\" action=\"/settings/memory/forget\">"
+                    "<input type=\"hidden\" name=\"section\" value=\"memory\">"
+                    f"<input type=\"hidden\" name=\"key\" value=\"{esc(key)}\">"
+                    "<input type=\"submit\" class=\"danger\" value=\"Forget\">"
+                    "</form></p></div>")
+            body += ("<p><a href=\"/api/memory/export\">Export memory</a>"
+                     "</p>")
+            return body
+        if section == "system":
+            try:
+                status = self.backend.status()
+            except Exception:
+                status = {}
+            try:
+                providers = self.backend.providers_enriched()
+            except Exception:
+                providers = []
+            try:
+                free = shutil.disk_usage(
+                    self.backend.state_dir).free // (1024 ** 3)
+                disk = f"{free} GB free"
+            except OSError:
+                disk = "unknown"
+            rows = [
+                ("Agent (daemon)",
+                 "running" if status.get("daemon_running") else "stopped"),
+                ("Policy engine (policyd)",
+                 "reachable" if status.get("policyd_socket") else "down"),
+                ("Kill switch",
+                 "ON" if status.get("killed") else "off"),
+                ("Read-only",
+                 "ON" if status.get("readonly") else "off"),
+                ("Disk", disk),
+                ("Web UI", "Local only (127.0.0.1)"),
+            ]
+            for provider in providers:
+                rows.append((f"Model {provider.get('name')}",
+                             "reachable" if provider.get("reachable")
+                             else "not reachable"))
+            body = "".join(
+                f"<p><strong>{esc(k)}</strong>: {esc(str(v))}</p>"
+                for k, v in rows)
+            body += (
+                "<div class=\"box\">"
+                "<form method=\"post\" action=\"/settings/system/selfcheck\">"
+                "<input type=\"hidden\" name=\"section\" value=\"system\">"
+                "<input type=\"submit\" value=\"Run self-check\">"
+                "</form></div>")
+            return body
+        if section == "advanced":
+            body = (
+                "<div class=\"box\"><h3>Local API</h3>"
+                "<p class=\"muted\">Read-only JSON endpoints for scripts.</p>"
+                "<p><code>GET /api/status</code><br>"
+                "<code>GET /api/tools</code><br>"
+                "<code>GET /api/approvals</code><br>"
+                "<code>GET /api/audit</code><br>"
+                "<code>GET /api/providers</code><br>"
+                "<code>GET /api/runs</code></p></div>"
+                "<div class=\"box\"><h3>Diagnostics bundle</h3>"
+                "<p class=\"muted\">Status and audit tail with secrets "
+                "removed.</p>"
+                "<form method=\"post\" action=\"/settings/advanced/diagnostics\">"
+                "<input type=\"hidden\" name=\"section\" value=\"advanced\">"
+                "<input type=\"submit\" value=\"Generate diagnostics\">"
+                "</form> "
+                "<p><a href=\"/api/diagnostics\">Download diagnostics</a></p>")
+            if diagnostics is not None:
+                body += "<pre>" + esc(diagnostics) + "</pre>"
+            body += (
+                "</div>"
+                "<div class=\"box\"><h3>Reset settings</h3>"
+                "<p class=\"muted\">Back to defaults. Chats stay. "
+                "Workspaces and run records are not touched.</p>"
+                "<form method=\"post\" action=\"/settings/advanced/reset\">"
+                "<input type=\"hidden\" name=\"section\" value=\"advanced\">"
+                "<input type=\"submit\" class=\"danger\" value=\"Reset\">"
+                "</form></div>")
+            return body
+        return "<p>Unknown section.</p>"
+
+    # -- run view (web UI v4) --------------------------------------------
+    def _run_page(self, run_id: str, run: dict) -> str:
+        esc = html.escape
+        summary = run.get("summary") if isinstance(run.get("summary"),
+                                                   dict) else {}
+        subtasks = summary.get("subtasks") or run.get("subtasks") or []
+        if not isinstance(subtasks, list):
+            subtasks = []
+        raw_status = str(run.get("status") or summary.get("status") or "")
+        if raw_status in ("running", "waiting for approval", "done",
+                          "stopped", "failed"):
+            status_label = raw_status
+        elif raw_status == "waiting":
+            status_label = "waiting for approval"
+        elif summary.get("ok"):
+            status_label = "done"
+        elif any(isinstance(s, dict) and s.get("status") == "needs_approval"
+                 for s in subtasks):
+            status_label = "waiting for approval"
+        elif summary.get("error"):
+            status_label = "failed"
+        else:
+            status_label = "running"
+        token_id = run.get("token_id") or summary.get("token_id") or ""
+        try:
+            pending = ([p for p in self.backend.pending_approvals()
+                        if str(p.get("token_id")) == str(token_id)]
+                       if token_id else [])
+        except Exception:
+            pending = []
+        # Server-rendered auto-refresh while running; zero JS (R-026:
+        # subtask output text is never stored or shown).
+        refresh = ('<meta http-equiv="refresh" content="5">'
+                   if status_label == "running" else "")
+        parts = ["<!DOCTYPE html>\n" + self._html_open()
+                 + "<head><meta charset=\"utf-8\">" + refresh
+                 + "<title>OpenCobot — run " + esc(run_id) + "</title>"
+                 + _PAGE_CSS + "</head>\n<body>"]
+        parts.append(f"<h1>Run <code>{esc(run_id)}</code></h1>")
+        parts.append(f"<p>{esc(str(run.get('task') or ''))}</p>")
+        parts.append(f"<p>Mode: {esc(str(run.get('mode') or summary.get('mode') or '—'))}"
+                     f" &middot; Sensitivity: "
+                     f"{esc(str(run.get('sensitivity') or summary.get('sensitivity') or '—'))}"
+                     f" &middot; Status: <strong>{esc(status_label)}</strong></p>")
+        if subtasks:
+            parts.append("<h2>Steps</h2><ul>")
+            for sub in subtasks:
+                if not isinstance(sub, dict):
+                    continue
+                parts.append(f"<li><strong>{esc(str(sub.get('title') or 'Untitled step'))}</strong>"
+                             f" — {esc(str(sub.get('status') or '—'))}</li>")
+            parts.append("</ul>")
+        else:
+            parts.append("<p>No steps recorded yet.</p>")
+        for item in pending:
+            parts.append("<div class=\"box\"><h3>Needs your OK</h3>")
+            parts.append(f"<p>The agent wants to run "
+                         f"<code>{esc(item['tool'])}</code> — Level "
+                         f"{esc(str(item['level']))}</p>")
+            parts.append(self._decide_forms(
+                item, next_url=f"/runs/{urllib.parse.quote(run_id)}"))
+            parts.append("</div>")
+        parts.append(f"<form method=\"get\" action=\"/runs/{urllib.parse.quote(run_id)}\">"
+                     "<input type=\"submit\" value=\"Refresh\"></form>")
+        parts.append(f"<form method=\"post\" action=\"/api/runs/{urllib.parse.quote(run_id)}/stop\">"
+                     "<input type=\"submit\" class=\"danger\" value=\"Stop this run\"></form>")
+        parts.append("<p><a href=\"/\">Back to chat</a></p>")
         parts.append("</body></html>")
         return "".join(parts)
 

@@ -36,6 +36,28 @@ from .protected_paths import is_protected_path
 from .tokens import CapabilityToken
 
 
+def _validate_arg_hash(arg_hash: str) -> None:
+    """Raise ValueError unless ``arg_hash`` is a 64-char lowercase hex
+    SHA-256 digest (the output format of :func:`argument_hash`)."""
+    if (
+        not isinstance(arg_hash, str)
+        or len(arg_hash) != 64
+        or any(c not in "0123456789abcdef" for c in arg_hash)
+    ):
+        raise ValueError(
+            "arg_hash must be a 64-character lowercase hex "
+            "SHA-256 digest (the output of argument_hash)"
+        )
+
+
+# Defaults for the web UI Settings (ADR-017 §h, General section).
+DEFAULT_UI_SETTINGS: dict = {
+    "default_mode": "ask",
+    "ask_before_online": True,
+}
+_UI_MODES = frozenset({"look", "ask", "every"})
+
+
 def argument_hash(args: dict | None) -> str:
     """Stable SHA-256 of the canonical JSON of ``args``.
 
@@ -141,6 +163,18 @@ class PolicyEngine:
     @property
     def _readonly_path(self) -> Path:
         return self.state_dir / "readonly.json"
+
+    @property
+    def _disabled_tools_path(self) -> Path:
+        return self.state_dir / "disabled_tools.json"
+
+    @property
+    def _workspaces_path(self) -> Path:
+        return self.state_dir / "workspaces.json"
+
+    @property
+    def _ui_settings_path(self) -> Path:
+        return self.state_dir / "ui_settings.json"
 
     # -- read-only mode (Phase 2) --------------------------------------
     def set_readonly(self, enabled: bool) -> bool:
@@ -259,15 +293,7 @@ class PolicyEngine:
         be a silent no-op, so it is rejected here, never recorded.
         Returns the approval id.
         """
-        if (
-            not isinstance(arg_hash, str)
-            or len(arg_hash) != 64
-            or any(c not in "0123456789abcdef" for c in arg_hash)
-        ):
-            raise ValueError(
-                "arg_hash must be a 64-character lowercase hex "
-                "SHA-256 digest (the output of argument_hash)"
-            )
+        _validate_arg_hash(arg_hash)
         approvals = _read_json(self._approvals_path, [])
         if not isinstance(approvals, list):
             approvals = []
@@ -361,7 +387,366 @@ class PolicyEngine:
         """True when the kill switch is engaged (file or in-memory flag)."""
         return self._killed or self._killswitch_path.exists()
 
+    # -- Settings changes (ADR-017 rule 1) ------------------------------
+    def record_settings_change(
+        self, action: str, details: dict | None = None
+    ) -> dict:
+        """Append a ``settings_changed`` audit event and return it.
+
+        Every web UI Settings change goes through policyd and lands
+        here, so a change is policyd-mediated and audited by
+        construction. ``action`` names the change (e.g.
+        ``"ui_setting_changed"``); ``details`` carries names/ids only.
+
+        Callers must NEVER pass secret values in ``details`` — no
+        keys, tokens, passwords or other credential material, only
+        the names/ids of what changed (e.g. a setting key, a tool
+        name, a workspace path). The audit log is append-only and
+        readable by the operator, so anything recorded here is
+        recorded forever.
+        """
+        if not isinstance(action, str) or not action.strip():
+            raise ValueError("action must be a non-empty string")
+        if details is not None and not isinstance(details, dict):
+            raise ValueError("details must be a dict if given")
+        entry = dict(details or {})
+        entry["type"] = "settings_changed"
+        entry["action"] = action
+        return self.audit.append(entry)
+
+    def _policy_decision_entry(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int | None,
+        arg_hash: str,
+        reason: str,
+    ) -> dict:
+        """Append a ``policy_decision`` denial with exactly the shape
+        :meth:`check` appends (same keys), and return the stored entry."""
+        return self.audit.append(
+            {
+                "type": "policy_decision",
+                "tool": tool_name,
+                "level": level,
+                "arg_hash": arg_hash,
+                "allowed": False,
+                "reason": reason,
+                "needs_approval": True,
+                "token_id": token_id,
+                "tainted": False,
+                "network_call": False,
+                "token_network": False,
+            }
+        )
+
+    def deny_request(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int | None,
+        arg_hash: str,
+    ) -> dict:
+        """Record a human denial of a pending call (ADR-017 rule 5).
+
+        Appends the ``policy_decision`` denial above, so the denied
+        item drops out of the UI's derived pending list
+        (``pending_approvals()`` reads ``policy_decision`` entries
+        with ``needs_approval=True`` and ``allowed=False``). ``arg_hash``
+        is validated exactly like :meth:`approve_with_hash` — a hash
+        that :func:`argument_hash` could never produce is a
+        ``ValueError``, never a recorded denial. Returns the stored entry.
+        """
+        _validate_arg_hash(arg_hash)
+        return self._policy_decision_entry(
+            token_id, tool_name, level, arg_hash, "denied by operator"
+        )
+
+    def record_approval_needed(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int,
+        args: dict | None,
+    ) -> dict:
+        """Record that "every" mode needs approval for a change.
+
+        Used by the orchestrator's "every" mode: each integrate waits
+        for the exact approval of its call, and this denial-shaped
+        ``policy_decision`` entry is what surfaces the wait in the
+        UI's derived pending list. Same shape as :meth:`deny_request`,
+        with the "every"-mode reason. Returns the stored entry.
+        """
+        return self._policy_decision_entry(
+            token_id,
+            tool_name,
+            level,
+            argument_hash(args),
+            "mode 'every' requires approval for every change",
+        )
+
+    # -- disabled tools (ADR-017 rule 2) --------------------------------
+    def _read_disabled_tools(self) -> list[str]:
+        data = _read_json(self._disabled_tools_path, [])
+        if not isinstance(data, list):
+            return []
+        return sorted({t for t in data if isinstance(t, str) and t.strip()})
+
+    def set_tool_disabled(self, tool_name: str, disabled: bool) -> dict:
+        """Disable (True) or re-enable (False) a tool in Settings.
+
+        A Settings toggle only adds or removes a tool from this set;
+        it can only make the agent MORE restricted, never raise a
+        tool above its registered level. ``tool_name`` must be a
+        non-empty string naming a registered tool (``ValueError``
+        otherwise — the web UI backend validates against the same
+        registry, and the engine re-checks so a forged request
+        cannot disable, or claim to disable, a tool that does not
+        exist). Stored sorted in ``disabled_tools.json`` (0600,
+        atomic write) and audited as a ``settings_changed`` event.
+        Returns ``{"tool": ..., "disabled": ...}``.
+        """
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError("tool_name must be a non-empty string")
+        tool_name = tool_name.strip()
+        try:
+            from tools.definitions import get_tool
+        except Exception:
+            get_tool = None
+        if get_tool is not None:
+            try:
+                get_tool(tool_name)
+            except KeyError:
+                raise ValueError(f"unknown tool: {tool_name}") from None
+        disabled = bool(disabled)
+        current = set(self._read_disabled_tools())
+        if disabled:
+            current.add(tool_name)
+        else:
+            current.discard(tool_name)
+        _write_json_0600(self._disabled_tools_path, sorted(current))
+        self.audit.append(
+            {
+                "type": "settings_changed",
+                "action": "tool_disabled" if disabled else "tool_enabled",
+                "tool": tool_name,
+            }
+        )
+        return {"tool": tool_name, "disabled": disabled}
+
+    def is_tool_disabled(self, tool_name: str) -> bool:
+        """True when ``tool_name`` is in the disabled set.
+
+        A missing or corrupt ``disabled_tools.json`` reads as "not
+        disabled" — never raises, so a damaged Settings file cannot
+        wedge every policy check.
+        """
+        if not isinstance(tool_name, str):
+            return False
+        try:
+            return tool_name in self._read_disabled_tools()
+        except Exception:
+            return False
+
+    def list_disabled_tools(self) -> list[str]:
+        """Sorted disabled tool names; ``[]`` when the file is missing
+        or corrupt."""
+        try:
+            return self._read_disabled_tools()
+        except Exception:
+            return []
+
+    # -- workspaces (ADR-017 stored operator grant) ----------------------
+    def _read_workspaces(self) -> list[dict]:
+        data = _read_json(self._workspaces_path, [])
+        if not isinstance(data, list):
+            return []
+        return [
+            w for w in data
+            if isinstance(w, dict)
+            and isinstance(w.get("path"), str)
+            and w.get("access") in ("read-only", "read-write")
+        ]
+
+    def list_workspaces(self) -> list[dict]:
+        """Stored operator-granted workspace roots.
+
+        Each entry is ``{"path": <resolved str>,
+        "access": "read-only" | "read-write"}``. Missing or corrupt
+        file reads as ``[]`` — never raises.
+        """
+        try:
+            return self._read_workspaces()
+        except Exception:
+            return []
+
+    def set_workspace(self, path: str, access: str) -> dict:
+        """Add or update a workspace root (stored operator grant).
+
+        ``access`` must be ``"read-only"`` or ``"read-write"`` and
+        ``path`` must exist and be a directory (``ValueError``
+        otherwise); symlinks are resolved, and upsert is by resolved
+        path. Written atomically (0600) and audited as a
+        ``settings_changed`` event (``"workspace_added"`` for a new
+        root, ``"workspace_access_changed"`` for an access change).
+        Returns the stored entry ``{"path": ..., "access": ...}``.
+        """
+        if access not in ("read-only", "read-write"):
+            raise ValueError('access must be "read-only" or "read-write"')
+        candidate = Path(path) if isinstance(path, (str, Path)) else None
+        if candidate is None or not candidate.is_dir():
+            raise ValueError("path must exist and be a directory")
+        resolved = str(candidate.resolve())
+        workspaces = self._read_workspaces()
+        existing = next(
+            (w for w in workspaces if w.get("path") == resolved), None
+        )
+        action = (
+            "workspace_access_changed" if existing is not None
+            else "workspace_added"
+        )
+        if existing is not None:
+            existing["access"] = access
+        else:
+            workspaces.append({"path": resolved, "access": access})
+        _write_json_0600(self._workspaces_path, workspaces)
+        self.audit.append(
+            {
+                "type": "settings_changed",
+                "action": action,
+                "path": resolved,
+                "access": access,
+            }
+        )
+        return {"path": resolved, "access": access}
+
+    def remove_workspace(self, path: str) -> bool:
+        """Remove a workspace root by resolved path.
+
+        Appends a ``settings_changed`` event (``"workspace_removed"``)
+        only when something was actually removed. Returns True iff a
+        root was removed.
+        """
+        try:
+            resolved = str(Path(path).resolve())
+        except (OSError, RuntimeError, TypeError):
+            return False
+        workspaces = self._read_workspaces()
+        kept = [w for w in workspaces if w.get("path") != resolved]
+        if len(kept) == len(workspaces):
+            return False
+        _write_json_0600(self._workspaces_path, kept)
+        self.audit.append(
+            {
+                "type": "settings_changed",
+                "action": "workspace_removed",
+                "path": resolved,
+            }
+        )
+        return True
+
+    def is_readonly_root(self, path: str) -> bool:
+        """True when ``path`` sits under a read-only workspace root.
+
+        Longest-prefix root wins: a more-specific read-write root
+        under a read-only root wins for paths under it (and vice
+        versa). Paths under no workspace root are not read-only.
+        Never raises.
+        """
+        try:
+            resolved = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError, TypeError):
+            return False
+        best: dict | None = None
+        best_depth = -1
+        for workspace in self.list_workspaces():
+            try:
+                root = Path(workspace["path"])
+            except (KeyError, TypeError):
+                continue
+            if resolved == root or resolved.is_relative_to(root):
+                depth = len(root.parts)
+                if depth > best_depth:
+                    best = workspace
+                    best_depth = depth
+        return best is not None and best.get("access") == "read-only"
+
+    # -- UI settings (ADR-017 §h, General) -------------------------------
+    def get_ui_settings(self) -> dict:
+        """Current UI settings; defaults when the file is missing or
+        corrupt: ``{"default_mode": "ask", "ask_before_online": True}``."""
+        data = _read_json(self._ui_settings_path, {})
+        settings = dict(DEFAULT_UI_SETTINGS)
+        if isinstance(data, dict):
+            for key in DEFAULT_UI_SETTINGS:
+                if key in data:
+                    settings[key] = data[key]
+        return settings
+
+    def set_ui_setting(self, key: str, value) -> dict:
+        """Set one UI setting (policyd-mediated, audited).
+
+        ``key`` must be ``"default_mode"`` (one of ``"look"`` /
+        ``"ask"`` / ``"every"``) or ``"ask_before_online"`` (a bool);
+        anything else raises ``ValueError``. Merges into the stored
+        dict, writes atomically (0600), appends a ``settings_changed``
+        audit event, and returns the full settings dict.
+        """
+        if key not in DEFAULT_UI_SETTINGS:
+            raise ValueError(
+                'key must be "default_mode" or "ask_before_online"'
+            )
+        if key == "default_mode" and value not in _UI_MODES:
+            raise ValueError('default_mode must be "look", "ask" or "every"')
+        if key == "ask_before_online" and not isinstance(value, bool):
+            raise ValueError("ask_before_online must be a bool")
+        settings = self.get_ui_settings()
+        settings[key] = value
+        _write_json_0600(self._ui_settings_path, settings)
+        self.audit.append(
+            {
+                "type": "settings_changed",
+                "action": "ui_setting_changed",
+                "key": key,
+                "value": value,
+            }
+        )
+        return settings
+
     # -- the check -----------------------------------------------------
+    def _readonly_workspace_arg(
+        self, token: CapabilityToken | None, args: dict
+    ) -> str | None:
+        """Description of the first path arg under a read-only
+        workspace root, or None.
+
+        Same path-arg extraction and resolution as
+        :meth:`_protected_path_arg`: relative paths resolve against
+        the token's first scope folder, symlinks are resolved before
+        the comparison, so a symlink inside a read-write area that
+        points into a read-only workspace is still denied.
+        """
+        base = None
+        if token is not None and token.scope_folders:
+            base = token.scope_folders[0]
+        for key, value in (args or {}).items():
+            if key not in PATH_ARG_KEYS:
+                continue
+            candidates = value if isinstance(value, (list, tuple)) else [value]
+            for candidate in candidates:
+                if isinstance(candidate, (str, Path)) and candidate != "":
+                    target = Path(candidate).expanduser()
+                    if not target.is_absolute():
+                        anchor = Path(base) if base is not None else Path.cwd()
+                        target = anchor / target
+                    try:
+                        resolved = target.resolve()
+                    except (OSError, RuntimeError):
+                        continue
+                    if self.is_readonly_root(resolved):
+                        return f"{key}={candidate}: workspace is read-only"
+        return None
+
     def _protected_path_arg(
         self, token: CapabilityToken | None, args: dict
     ) -> str | None:
@@ -417,11 +802,14 @@ class PolicyEngine:
     ) -> Decision:
         """Decide whether ``tool_name`` at ``level`` may run under ``token``.
 
-        Rules, in order: kill switch; read-only mode (level 1+ denied);
+        Rules, in order: kill switch; disabled tool (ADR-017 rule 2);
+        read-only mode (level 1+ denied);
         token present and unexpired; tool in token; every path-like
         argument inside token scope; no path-like argument may name a
         protected path (R-031 — enforced regardless of token scope,
-        after symlink/junction resolution); network calls need a token
+        after symlink/junction resolution); level 1+ calls whose
+        path-like arguments fall under a read-only workspace root
+        (ADR-017, longest-prefix root wins); network calls need a token
         with ``network=True`` (default False — fail closed); tainted
         context locks level 3+; levels 3 and 4 need a live approval;
         levels 0-2 are allowed in scope.
@@ -439,6 +827,11 @@ class PolicyEngine:
 
         if self.is_killed():
             decision = Decision(False, "kill switch active")
+        elif self.is_tool_disabled(tool_name):
+            # ADR-017 rule 2: a disabled tool is denied (audited)
+            # before any other rule except the kill switch — at every
+            # level, including level 0.
+            decision = Decision(False, "tool disabled in Settings")
         elif self.is_readonly() and level >= 1:
             decision = Decision(False, "read-only mode")
         elif token is None:
@@ -451,6 +844,13 @@ class PolicyEngine:
             decision = Decision(False, "outside capability token scope")
         elif (protected := self._protected_path_arg(token, args)) is not None:
             decision = Decision(False, f"protected path: {protected}")
+        elif level >= 1 and (
+            (ws_arg := self._readonly_workspace_arg(token, args)) is not None
+        ):
+            # ADR-017: level 1+ calls whose path arguments fall under
+            # a read-only workspace root are denied; level 0 is
+            # unaffected, and the longest-prefix root wins.
+            decision = Decision(False, "workspace is read-only")
         elif network_call and not token.network:
             decision = Decision(
                 False, "network access not allowed by capability token"
