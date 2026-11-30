@@ -797,8 +797,12 @@ def test_gateway_orchestrator_rejected_config_untouched(
 
 # -- gateway providers (cloud add flow) ---------------------------------------
 
-def test_gateway_provider_add_stores_key_0600(server, tmp_path, monkeypatch):
-    # ADR-013 opt-in on: this test exercises the opted-in key-entry flow.
+def test_gateway_provider_add_rejects_pasted_key_even_when_opted_in(
+        server, tmp_path, monkeypatch):
+    # ADR-017 retires ADR-013's UI key-entry opt-in: a pasted key is
+    # now ALWAYS rejected, even with OPENCOBOT_ALLOW_UI_KEY_STORAGE=1.
+    # (This test replaces the old opted-in key-storage test; the
+    # coverage is kept, the expectation is reversed.)
     monkeypatch.setenv("OPENCOBOT_ALLOW_UI_KEY_STORAGE", "1")
     gw_path = _gateway_tmp(monkeypatch, tmp_path)
     key = "sk-test-KEY-9f8e7d6c5b4a"
@@ -810,24 +814,21 @@ def test_gateway_provider_add_stores_key_0600(server, tmp_path, monkeypatch):
                                     "model": "test-model",
                                     "egress": "cloud-backed",
                                     "api_key": key})
-    assert status == 200
-    payload = json.loads(body)
-    assert payload["ok"] is True
-    assert payload["provider"]["name"] == "test-cloud"
-    assert payload["key_stored"] is True
-    # The key is never echoed: not in the response, not in gateway.json.
+    assert status == 400
+    # Nothing written: no key file, no provider entry, no config file.
     assert key not in body
-    raw = gw_path.read_text(encoding="utf-8")
-    assert key not in raw
-    entries = json.loads(raw)["providers"]
-    assert [e["name"] for e in entries] == ["test-cloud"]
-    assert entries[0]["kind"] == "openai-compatible"
-    assert entries[0]["model"] == "test-model"
-    # ... it lives only in the 0600 key file under the state dir.
-    key_path = server["state_dir"] / "secrets" / "test-cloud.key"
-    assert key_path.is_file()
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
-    assert key_path.read_text(encoding="utf-8").strip() == key
+    assert not (server["state_dir"] / "secrets" / "test-cloud.key").exists()
+    assert not gw_path.exists()
+    # The same rejection applies through the Settings add-model form.
+    status, body = fetch_form_auth(
+        server, "/settings/models/add",
+        {"name": "test-cloud-2", "kind": "openai-compatible",
+         "base_url": "https://api.example.test/v1", "model": "test-model",
+         "egress": "cloud-backed", "api_key": key,
+         "section": "models"})
+    assert status == 400
+    assert not (server["state_dir"] / "secrets" / "test-cloud-2.key").exists()
+    assert not gw_path.exists()
 
 
 def test_gateway_provider_add_rejects_unknown_kind(server, tmp_path,
@@ -962,3 +963,578 @@ def test_benchmark_html_page_for_browsers(server):
     assert "ollama-local" in body
     assert "<style>" in body
     assert "<script" not in body.lower()
+
+# -- web UI v4: chat-first layout + Settings (ADR-017) ---------------------
+#
+# The policy worker's new backend methods (record_settings_change,
+# deny_request, set_tool_disabled, list_workspaces, set_workspace,
+# remove_workspace, get_ui_settings, set_ui_setting) do not exist in
+# this tree yet, so tests that need them stub them on the server's
+# backend instance with fakes that record the call AND append a
+# settings_changed audit entry, exactly the shape the policyd op will
+# write. The decide endpoint's approve_with_hash is NOT faked: it
+# already exists and is tested for real. End-to-end policyd coverage
+# of the stubbed methods is verified after the merge.
+
+V4_SECTIONS = ["general", "workspaces", "models", "tools", "safety",
+               "approvals", "audit", "memory", "system", "advanced"]
+
+
+def _install_settings_fakes(server, monkeypatch):
+    """Stub the policy worker's backend methods on the live backend.
+
+    Returns {"calls": [...], "disabled": set, "workspaces": [...],
+    "ui_settings": {...}, "denied": [...]} so tests can assert what
+    the UI asked policyd to do. The record_settings_change fake also
+    appends a real settings_changed audit entry, so GET /api/audit
+    shows it exactly as the merged policyd op will.
+    """
+    backend = server["server"].RequestHandlerClass.backend
+    state_dir = server["state_dir"]
+    calls: list = []
+    denied: list = []
+    disabled: set = set()
+    workspaces: list = []
+    ui_settings = {"default_mode": "ask", "ask_before_online": True}
+
+    def record(action, details=None):
+        entry = {"type": "settings_changed", "action": action,
+                 "details": details or {}}
+        AuditLog(state_dir / "audit.jsonl").append(entry)
+        calls.append((action, details or {}))
+        return {"ok": True, "action": action}
+
+    def deny(token_id, tool_name, level, arg_hash):
+        denied.append((token_id, tool_name, level, arg_hash))
+        return {"ok": True, "denied": True}
+
+    def set_disabled(tool_name, is_disabled):
+        if is_disabled:
+            disabled.add(tool_name)
+        else:
+            disabled.discard(tool_name)
+        return {"ok": True, "tool": tool_name, "disabled": bool(is_disabled)}
+
+    def list_disabled():
+        return sorted(disabled)
+
+    def list_ws():
+        return [dict(w) for w in workspaces]
+
+    def set_ws(path, access):
+        for w in workspaces:
+            if w["path"] == path:
+                w["access"] = access
+                return {"ok": True, "path": path, "access": access}
+        workspaces.append({"path": path, "access": access})
+        return {"ok": True, "path": path, "access": access}
+
+    def remove_ws(path):
+        for w in list(workspaces):
+            if w["path"] == path:
+                workspaces.remove(w)
+                return True
+        return False
+
+    def get_ui():
+        return dict(ui_settings)
+
+    def set_ui(key, value):
+        ui_settings[key] = value
+        return {"ok": True, key: value}
+
+    monkeypatch.setattr(backend, "record_settings_change", record)
+    monkeypatch.setattr(backend, "deny_request", deny)
+    monkeypatch.setattr(backend, "set_tool_disabled", set_disabled)
+    monkeypatch.setattr(backend, "list_disabled_tools", list_disabled)
+    monkeypatch.setattr(backend, "list_workspaces", list_ws)
+    monkeypatch.setattr(backend, "set_workspace", set_ws)
+    monkeypatch.setattr(backend, "remove_workspace", remove_ws)
+    monkeypatch.setattr(backend, "get_ui_settings", get_ui)
+    monkeypatch.setattr(backend, "set_ui_setting", set_ui)
+    return {"calls": calls, "denied": denied, "disabled": disabled,
+            "workspaces": workspaces, "ui_settings": ui_settings}
+
+
+def _post_form_no_redirect(server, path, fields, headers=None):
+    """POST a urlencoded form WITHOUT following the 303 redirect.
+
+    urllib follows redirects by default, so a 303 to a run view that
+    needs the (stubbed) daemon would surface as that page's 404.
+    Returns (status, body, location header or None).
+    """
+    import http.client
+
+    body = urllib.parse.urlencode(fields)
+    hdrs = {"Authorization": f"Bearer {server['token']}",
+            "Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        hdrs.update(headers)
+    conn = http.client.HTTPConnection("127.0.0.1", server["port"], timeout=5)
+    try:
+        conn.request("POST", path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8"), resp.getheader("Location")
+    finally:
+        conn.close()
+
+
+def _seed_v4_run(state_dir, run_id="run-view-1", token_id="tok-inbox"):
+    """A stored run with a needs_approval subtask (run-view fixture).
+
+    The token id lives inside ``summary``: Memory.store rejects a
+    top-level value key containing "token" (secret-marker check), so
+    the run view reads it from either place.
+    """
+    Memory(state_dir).store("orchestrator:proj:last_run", {
+        "run_id": run_id, "task": "Tidy my Downloads folder",
+        "ts": "2026-11-29T03:00:00+00:00",
+        "mode": "ask", "sensitivity": "public", "status": "waiting",
+        "summary": {"ok": False, "token_id": token_id,
+                    "subtasks": [{"title": "Move old files to trash",
+                                  "status": "needs_approval"}],
+                    "integrated": ["summary.md"]}})
+
+
+def test_v4_settings_pages_have_no_secret_inputs(server):
+    for section in V4_SECTIONS:
+        status, body = fetch_auth(server, f"/settings?section={section}")
+        assert status == 200, section
+        assert 'type="password"' not in body, section
+        assert 'name="api_key"' not in body, section
+        assert 'name="key"' not in body, section
+        assert 'name="secret"' not in body, section
+        assert 'name="token"' not in body, section
+        assert "<script" not in body.lower(), section
+        assert "cdn" not in body.lower(), section
+
+
+def test_v4_new_pages_have_no_script_or_external_assets(server):
+    # NOTE: the test name must not contain "cdn": the Settings pages
+    # render the always-blocked list, which includes the state dir
+    # path -- and pytest names the per-test tmp dir after the test,
+    # so a "cdn" in the name would put "cdn" in the served page
+    # through the path alone, not through any served asset.
+    status, body = fetch_auth(server, "/")
+    assert status == 200
+    assert "<script" not in body.lower() and "cdn" not in body.lower()
+    _seed_v4_run(server["state_dir"])
+    status, body = fetch_auth(server, "/runs/run-view-1")
+    assert status == 200
+    assert "<script" not in body.lower() and "cdn" not in body.lower()
+    for section in V4_SECTIONS:
+        status, body = fetch_auth(server, f"/settings?section={section}")
+        assert status == 200, section
+        assert "<script" not in body.lower(), section
+        assert "cdn" not in body.lower(), section
+
+
+def test_v4_main_page_is_chat_first(server, monkeypatch):
+    _install_settings_fakes(server, monkeypatch)
+    status, body = fetch_auth(server, "/")
+    assert status == 200
+    assert "<form" in body and 'action="/chat"' in body
+    assert 'name="message"' in body
+    assert 'name="workspace"' in body
+    assert 'name="model"' in body
+    assert 'name="mode"' in body
+    assert "Settings" in body
+    assert "Approvals" in body
+    assert "New chat" in body
+    # The v3 surfaces the existing test needs are still on the page.
+    assert "Waiting for you" in body
+    assert "Nothing is waiting" in body
+
+
+def test_v4_decide_endpoint_approves_exact_call(server, monkeypatch):
+    fakes = _install_settings_fakes(server, monkeypatch)
+    engine = PolicyEngine(server["state_dir"])
+    args = {"argv": ["echo", "hi"]}
+    arg_hash = _seed_denied_l3_call(server["state_dir"], args=args)
+    other_hash = argument_hash({"argv": ["echo", "bye"]})
+    # A different arg_hash does NOT approve the original call: the
+    # other-hash approval exists, but only for its own exact call.
+    status, body = fetch_form_auth(
+        server, "/api/approvals/decide",
+        {"token_id": "tok-inbox", "tool_name": "run_command", "level": "3",
+         "arg_hash": other_hash, "decision": "approve", "next": "/"})
+    assert status == 200
+    assert engine.has_approval("tok-inbox", "run_command", 3,
+                               {"argv": ["echo", "bye"]}) is True
+    assert engine.has_approval("tok-inbox", "run_command", 3, args) is False
+    # The exact hash does — and the approval record matches exactly.
+    status, body = fetch_form_auth(
+        server, "/api/approvals/decide",
+        {"token_id": "tok-inbox", "tool_name": "run_command", "level": "3",
+         "arg_hash": arg_hash, "decision": "approve", "next": "/"})
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+    assert engine.has_approval("tok-inbox", "run_command", 3, args) is True
+    backend = WebUIBackend(server["state_dir"])
+    assert any(a.get("token_id") == "tok-inbox"
+               and a.get("tool_name") == "run_command"
+               and a.get("level") == 3
+               and a.get("arg_hash") == arg_hash
+               for a in backend.approvals())
+    # Approving the same exact action again still works.
+    status, _ = fetch_form_auth(
+        server, "/api/approvals/decide",
+        {"token_id": "tok-inbox", "tool_name": "run_command", "level": "3",
+         "arg_hash": arg_hash, "decision": "approve", "next": "/"})
+    assert status == 200
+    # The grant was audited through record_settings_change.
+    assert any(a == "approval_granted" for a, _ in fakes["calls"])
+
+
+def test_v4_decide_endpoint_deny_and_bad_input(server, monkeypatch):
+    fakes = _install_settings_fakes(server, monkeypatch)
+    engine = PolicyEngine(server["state_dir"])
+    args = {"argv": ["echo", "hi"]}
+    arg_hash = _seed_denied_l3_call(server["state_dir"], args=args)
+    # Bad hash / missing fields are 400s, never 500s, and record nothing.
+    status, _ = fetch_form_auth(
+        server, "/api/approvals/decide",
+        {"token_id": "tok-inbox", "tool_name": "run_command", "level": "3",
+         "arg_hash": "deadbeef", "decision": "approve", "next": "/"})
+    assert status == 400
+    status, _ = fetch_form_auth(
+        server, "/api/approvals/decide",
+        {"tool_name": "run_command", "level": "3",
+         "arg_hash": arg_hash, "decision": "approve", "next": "/"})
+    assert status == 400
+    assert engine.has_approval("tok-inbox", "run_command", 3, args) is False
+    # Deny goes through deny_request and is audited.
+    status, body = fetch_form_auth(
+        server, "/api/approvals/decide",
+        {"token_id": "tok-inbox", "tool_name": "run_command", "level": "3",
+         "arg_hash": arg_hash, "decision": "deny", "next": "/settings?section=approvals"})
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+    assert ("tok-inbox", "run_command", 3, arg_hash) in fakes["denied"]
+    assert any(a == "approval_denied" for a, _ in fakes["calls"])
+    # An absolute-URL `next` is not followed: it falls back to "/".
+    status, _, location = _post_form_no_redirect(
+        server, "/api/approvals/decide",
+        {"token_id": "tok-inbox", "tool_name": "run_command", "level": "3",
+         "arg_hash": arg_hash, "decision": "deny",
+         "next": "https://evil.example/"},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/"
+
+
+def test_v4_tools_toggle_restriction_only(server, monkeypatch):
+    fakes = _install_settings_fakes(server, monkeypatch)
+    backend = server["server"].RequestHandlerClass.backend
+    real_tools = backend.tools()
+    l4_tools = [dict(t) for t in real_tools]
+    l4_tools.append({"name": "wipe_disk", "level": 4,
+                     "description": "Wipe a disk (blocked)"})
+    monkeypatch.setattr(backend, "tools", lambda: l4_tools)
+    fakes["disabled"].add("wipe_disk")
+    # Forged enable of a level-4 tool: 400, nothing written.
+    status, _ = fetch_form_auth(
+        server, "/settings/tools/toggle",
+        {"tool": "wipe_disk", "disabled": "0", "section": "tools"})
+    assert status == 400
+    assert "wipe_disk" in fakes["disabled"]
+    # Forged level above the registered level: 400, nothing written.
+    status, _ = fetch_form_auth(
+        server, "/settings/tools/toggle",
+        {"tool": "run_command", "disabled": "0", "level": "4",
+         "section": "tools"})
+    assert status == 400
+    assert "run_command" not in fakes["disabled"]
+    # A legitimate restriction (turn a tool off) works and is audited.
+    status, body = fetch_form_auth(
+        server, "/settings/tools/toggle",
+        {"tool": "list_dir", "disabled": "1", "section": "tools"})
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+    assert "list_dir" in fakes["disabled"]
+    assert any(a == "tool_disabled_changed" for a, _ in fakes["calls"])
+
+
+def test_v4_run_stop_posts_orchestrator_stop(server, monkeypatch):
+    backend = server["server"].RequestHandlerClass.backend
+    seen = []
+
+    def fake_daemon(op, timeout=3.0, **fields):
+        seen.append((op, fields))
+        if op == "orchestrator_stop":
+            return {"ok": True, "stopped": [fields.get("run_id") or "all"]}
+        if op == "orchestrator_status":
+            return {"ok": True, "run_id": "run-x", "status": "running",
+                    "task": "t", "subtasks": []}
+        return None
+
+    monkeypatch.setattr(backend, "_daemon_request", fake_daemon)
+    status, _, location = _post_form_no_redirect(
+        server, "/api/runs/run-x/stop", {},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/runs/run-x"
+    assert ("orchestrator_stop", {"run_id": "run-x"}) in seen
+    status, _, location = _post_form_no_redirect(
+        server, "/api/runs/stop", {},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/"
+    assert ("orchestrator_stop", {}) in seen
+
+
+def test_v4_settings_posts_are_audited(server, monkeypatch):
+    fakes = _install_settings_fakes(server, monkeypatch)
+    # Tool toggle.
+    status, _ = fetch_form_auth(
+        server, "/settings/tools/toggle",
+        {"tool": "list_dir", "disabled": "1", "section": "tools"})
+    assert status == 200
+    # Default-mode change.
+    status, _ = fetch_form_auth(
+        server, "/settings/general",
+        {"default_mode": "every", "section": "general"})
+    assert status == 200
+    assert fakes["ui_settings"]["default_mode"] == "every"
+    # Memory forget.
+    Memory(server["state_dir"]).store("pref:editor", {"title": "VS Code"})
+    assert "pref:editor" in Memory(server["state_dir"]).list_keys()
+    status, _ = fetch_form_auth(
+        server, "/settings/memory/forget",
+        {"key": "pref:editor", "section": "memory"})
+    assert status == 200
+    assert "pref:editor" not in Memory(server["state_dir"]).list_keys()
+    # All three landed in the audit log as settings_changed entries.
+    _, body = fetch_auth(server, "/api/audit?limit=100")
+    entries = json.loads(body)["entries"]
+    actions = {e.get("action") for e in entries
+               if e.get("type") == "settings_changed"}
+    assert {"tool_disabled_changed", "default_mode_changed",
+            "memory_forgotten"} <= actions
+
+
+def test_v4_settings_toggle_end_to_end_real_policyd(server):
+    """Post-merge integration: a real Settings POST, real policyd.
+
+    The v4 Settings tests stub the policy backend methods (the policy
+    worker's ops did not exist in the UI tree); this test runs the
+    whole path for real — form POST -> backend -> PolicyClient ->
+    policyd -> engine state + audit log — with no fakes installed.
+    """
+    from policy.client import PolicyClient
+    from policy.engine import PolicyEngine
+
+    state_dir = server["state_dir"]
+    status, _ = fetch_form_auth(
+        server, "/settings/tools/toggle",
+        {"tool": "list_dir", "disabled": "1", "section": "tools"})
+    assert status == 200
+    assert PolicyEngine(state_dir).is_tool_disabled("list_dir") is True
+    client = PolicyClient(state_dir)
+    token = client.issue_token([str(state_dir)], ["list_dir"])
+    decision = PolicyEngine(state_dir).check(
+        token, "list_dir", 0, {"path": str(state_dir)})
+    assert decision.allowed is False
+    assert decision.reason == "tool disabled in Settings"
+    _, body = fetch_auth(server, "/api/audit?limit=100")
+    entries = json.loads(body)["entries"]
+    assert any(e.get("type") == "settings_changed"
+               and e.get("action") == "tool_disabled_changed"
+               for e in entries)
+    status, _ = fetch_form_auth(
+        server, "/settings/tools/toggle",
+        {"tool": "list_dir", "disabled": "0", "section": "tools"})
+    assert status == 200
+    assert PolicyEngine(state_dir).is_tool_disabled("list_dir") is False
+
+
+def test_v4_add_model_without_key_works(server, tmp_path, monkeypatch):
+    fakes = _install_settings_fakes(server, monkeypatch)
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    status, body = fetch_form_auth(
+        server, "/settings/models/add",
+        {"name": "env-cloud", "kind": "openai-compatible",
+         "base_url": "https://api.example.test/v1", "model": "test-model",
+         "egress": "cloud-backed", "api_key_env": "EXAMPLE_API_KEY",
+         "section": "models"})
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+    entries = json.loads(gw_path.read_text(encoding="utf-8"))["providers"]
+    assert [e["name"] for e in entries] == ["env-cloud"]
+    assert entries[0].get("api_key_env") == "EXAMPLE_API_KEY"
+    assert any(a == "provider_added" for a, _ in fakes["calls"])
+
+
+def test_v4_chat_post_validation_and_daemon_unreachable(server, monkeypatch):
+    backend = server["server"].RequestHandlerClass.backend
+    # Empty message is a 400.
+    status, _ = fetch_form_auth(
+        server, "/chat",
+        {"message": "   ", "workspace": os.getcwd(), "model": "auto",
+         "mode": "ask"})
+    assert status == 400
+    # Unknown workspace is a 400.
+    status, _ = fetch_form_auth(
+        server, "/chat",
+        {"message": "hi", "workspace": "/nonexistent-workspace-xyz",
+         "model": "auto", "mode": "ask"})
+    assert status == 400
+    # Unknown mode is a 400.
+    status, _ = fetch_form_auth(
+        server, "/chat",
+        {"message": "hi", "workspace": os.getcwd(), "model": "auto",
+         "mode": "reckless"})
+    assert status == 400
+    # Read-only refuses with a rendered error naming read-only.
+    fetch_auth(server, "/api/readonly", method="POST", data={"enabled": True})
+    try:
+        status, body = fetch_form_auth(
+            server, "/chat",
+            {"message": "hi", "workspace": os.getcwd(), "model": "auto",
+             "mode": "ask"}, headers={"Accept": "text/html"})
+        assert status == 403
+        assert "read-only" in body.lower()
+    finally:
+        fetch_auth(server, "/api/readonly", method="POST",
+                   data={"enabled": False})
+    # Daemon unreachable: a rendered error naming the failure.
+    monkeypatch.setattr(backend, "_daemon_request", lambda op, timeout=3.0,
+                        **fields: None)
+    status, body = fetch_form_auth(
+        server, "/chat",
+        {"message": "list my files", "workspace": os.getcwd(),
+         "model": "auto", "mode": "ask"}, headers={"Accept": "text/html"})
+    assert status == 503
+    assert "daemon" in body.lower()
+
+
+def test_v4_chat_post_starts_run(server, monkeypatch):
+    backend = server["server"].RequestHandlerClass.backend
+    seen = []
+
+    def fake_daemon(op, timeout=3.0, **fields):
+        seen.append((op, fields))
+        if op == "status":
+            return {"ok": True, "allowed_roots": [os.getcwd()]}
+        if op == "orchestrator_run_async":
+            return {"ok": True, "run_id": "run-123"}
+        return None
+
+    monkeypatch.setattr(backend, "_daemon_request", fake_daemon)
+    status, _, location = _post_form_no_redirect(
+        server, "/chat",
+        {"message": "list my files", "workspace": os.getcwd(),
+         "model": "auto", "mode": "ask"}, headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/runs/run-123"
+    run_calls = [f for op, f in seen if op == "orchestrator_run_async"]
+    assert len(run_calls) == 1
+    call = run_calls[0]
+    assert call["task"] == "list my files"
+    assert call["mode"] == "ask"
+    assert call["sensitivity"] == "secret"  # ask_before_online defaults on
+    assert call["workspace"] == os.getcwd()
+    assert isinstance(call["token"], dict) and call["token"].get("token_id")
+    assert call["token"].get("scope_folders") == [os.getcwd()]
+    assert call["token"].get("network") is False
+
+
+def test_v4_run_view_renders_stored_run_and_decide_form(server):
+    _seed_v4_run(server["state_dir"])
+    arg_hash = _seed_denied_l3_call(server["state_dir"])
+    status, body = fetch_auth(server, "/runs/run-view-1")
+    assert status == 200
+    assert "Tidy my Downloads folder" in body
+    assert "Move old files to trash" in body
+    assert "needs_approval" in body
+    assert 'action="/api/approvals/decide"' in body
+    assert 'name="token_id" value="tok-inbox"' in body
+    assert f'value="{arg_hash}"' in body
+    assert "Back to chat" in body
+
+
+def test_v4_memory_export_excludes_runs_and_redacts(server):
+    Memory(server["state_dir"]).store("pref:editor", {"title": "VS Code"})
+    Memory(server["state_dir"]).store("orchestrator:proj:last_run",
+                                      {"run_id": "r", "task": "t"})
+    status, body = fetch_auth(server, "/api/memory/export")
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["ok"] is True
+    assert "pref:editor" in payload["keys"]
+    assert "orchestrator:proj:last_run" not in payload["keys"]
+    _, settings_body = fetch_auth(server, "/settings?section=memory")
+    assert "pref:editor" in settings_body
+    assert "orchestrator:proj:last_run" not in settings_body
+
+
+def test_v4_remaining_settings_actions(server, tmp_path, monkeypatch):
+    """Workspaces/models/audit/system/advanced actions + theme + safety."""
+    fakes = _install_settings_fakes(server, monkeypatch)
+    _gateway_tmp(monkeypatch, tmp_path)
+    # Workspaces add + remove.
+    status, _ = fetch_form_auth(server, "/settings/workspaces/add",
+                                {"path": "/tmp/ws1", "access": "read-write",
+                                 "section": "workspaces"})
+    assert status == 200
+    assert {"path": "/tmp/ws1", "access": "read-write"} in fakes["workspaces"]
+    status, body = fetch_auth(server, "/settings?section=workspaces")
+    assert status == 200
+    assert "/tmp/ws1" in body and "Always blocked" in body
+    status, _ = fetch_form_auth(server, "/settings/workspaces/remove",
+                                {"path": "/tmp/ws1", "section": "workspaces"})
+    assert status == 200
+    assert fakes["workspaces"] == []
+    # Models orchestrator + ask-before-online. (workers is a repeated
+    # form field, not a JSON list, in a browser post.)
+    status, _ = fetch_form_auth(server, "/settings/models/orchestrator",
+                                [("architect", "ollama-local"),
+                                 ("workers", "openai-compatible"),
+                                 ("section", "models")])
+    assert status == 200
+    status, _ = fetch_form_auth(server, "/settings/models/ask-online",
+                                {"ask_before_online": "false",
+                                 "section": "models"})
+    assert status == 200
+    assert fakes["ui_settings"]["ask_before_online"] is False
+    # Audit verify + system self-check render their results.
+    status, body = fetch_form_auth(server, "/settings/audit/verify",
+                                   {"section": "audit"},
+                                   headers={"Accept": "text/html"})
+    assert status == 200 and "Audit log verified" in body
+    status, body = fetch_form_auth(server, "/settings/system/selfcheck",
+                                   {"section": "system"},
+                                   headers={"Accept": "text/html"})
+    assert status == 200 and "Self-check" in body
+    assert "Local only (127.0.0.1)" in body
+    # Advanced diagnostics + reset.
+    status, body = fetch_form_auth(server, "/settings/advanced/diagnostics",
+                                   {"section": "advanced"},
+                                   headers={"Accept": "text/html"})
+    assert status == 200 and "OpenCobot diagnostics" in body
+    status, body = fetch_auth(server, "/api/diagnostics")
+    assert status == 200 and "OpenCobot diagnostics" in body
+    fakes["disabled"].add("list_dir")
+    status, _ = fetch_form_auth(server, "/settings/advanced/reset",
+                                {"section": "advanced"})
+    assert status == 200
+    assert fakes["disabled"] == set()
+    assert fakes["ui_settings"]["default_mode"] == "ask"
+    assert any(a == "settings_reset" for a, _ in fakes["calls"])
+    # Safety page renders the kill + read-only forms.
+    status, body = fetch_auth(server, "/settings?section=safety")
+    assert status == 200
+    assert "/api/kill" in body and "/api/readonly" in body
+    assert "10 min" in body and "fixed by policy" in body
+    # Theme cookie turns the page dark.
+    status, body = fetch_auth(server, "/settings?section=general",
+                              headers={"Cookie": "theme=dark"})
+    assert status == 200 and 'class="dark"' in body
+    # Unknown settings action is a 404; bad access is a 400.
+    status, _ = fetch_form_auth(server, "/settings/nope/action",
+                                {"section": "general"})
+    assert status == 404
+    status, _ = fetch_form_auth(server, "/settings/workspaces/add",
+                                {"path": "/tmp/ws2", "access": "wide-open",
+                                 "section": "workspaces"})
+    assert status == 400

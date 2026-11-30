@@ -11,10 +11,17 @@ to store a key, and the gateway must not read a key file even if one
 is already on disk (fail closed). With the opt-in ON the existing
 behaviour still works: the key is stored 0600, the gateway reads it,
 and an env var still takes precedence over the file.
+
+ADR-017 (web UI v4) RETIRED the UI key-entry flow entirely: the
+add-model form has no key field and the backend refuses a pasted key
+in every case, opt-in or not. The gateway side is unchanged — it
+still reads a previously stored key file (opt-in ON) and still
+ignores it (opt-in OFF) — so the gateway tests below still apply,
+while the UI-entry tests now assert refusal / absence in both
+opt-in states.
 """
 
 import json
-import stat
 import sys
 from pathlib import Path
 
@@ -61,7 +68,7 @@ def test_optin_off_backend_add_provider_refuses_key(monkeypatch, tmp_path):
     gw_path = _gateway_tmp(monkeypatch, tmp_path)
     state_dir = tmp_path / "state"
     backend = WebUIBackend(state_dir)
-    with pytest.raises(ValueError, match="opt-in"):
+    with pytest.raises(ValueError, match="not allowed"):
         backend.add_provider(_entry(), FILE_KEY)
     # Nothing stored, and the provider entry was not written either.
     assert not (state_dir / "secrets" / "test-cloud.key").exists()
@@ -112,18 +119,17 @@ def test_optin_off_gateway_ignores_key_file_on_disk(monkeypatch, tmp_path):
     assert "Authorization" not in seen
 
 
-# -- opt-in ON: existing behaviour still works ---------------------------------
+# -- opt-in ON: the UI key entry is RETIRED (ADR-017) -----------------------
+# The gateway still reads a previously stored key file (tests below),
+# but the UI never stores a pasted key any more -- opt-in or not.
 
-def test_optin_on_backend_add_provider_stores_key_0600(monkeypatch, tmp_path):
+def test_optin_on_backend_add_provider_refuses_key(monkeypatch, tmp_path):
     _optin_on(monkeypatch)
     _gateway_tmp(monkeypatch, tmp_path)
     state_dir = tmp_path / "state"
-    result = WebUIBackend(state_dir).add_provider(_entry(), FILE_KEY)
-    assert result["key_stored"] is True
-    key_path = state_dir / "secrets" / "test-cloud.key"
-    assert key_path.is_file()
-    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
-    assert key_path.read_text(encoding="utf-8").strip() == FILE_KEY
+    with pytest.raises(ValueError, match="not allowed"):
+        WebUIBackend(state_dir).add_provider(_entry(), FILE_KEY)
+    assert not (state_dir / "secrets" / "test-cloud.key").exists()
 
 
 def test_optin_on_gateway_reads_stored_key(monkeypatch, tmp_path):
@@ -159,21 +165,19 @@ def test_optin_on_env_key_still_takes_precedence_over_file_key(
     assert seen.get("Authorization") == f"Bearer {ENV_KEY}"
 
 
-# -- opt-in OFF: the form is disabled with a visible warning -------------------
+# -- the form has no key field at all any more (ADR-017) ---------------------
 
-def test_optin_off_status_page_disables_key_field_and_warns(
+def test_optin_off_status_page_has_no_key_field(
         server, tmp_path, monkeypatch):
     _optin_off(monkeypatch)
     status, body = fetch_auth(server, "/")
     assert status == 200
-    assert "ADR-013" in body
-    assert "name=\"api_key\" size=\"40\" disabled" in body
+    assert "name=\"api_key\"" not in body
 
 
-def test_optin_on_status_page_enables_key_field(
+def test_optin_on_status_page_has_no_key_field(
         server, tmp_path, monkeypatch):
     _optin_on(monkeypatch)
     status, body = fetch_auth(server, "/")
     assert status == 200
-    assert "name=\"api_key\" size=\"40\" disabled" not in body
-    assert "name=\"api_key\"" in body
+    assert "name=\"api_key\"" not in body

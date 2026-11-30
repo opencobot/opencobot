@@ -33,7 +33,10 @@ Ops (every request: ``{"auth": <daemon token>, "op": ...}``):
 ``run_tool`` (policy-gated, needs policyd), ``kill``/``unkill``,
 ``gateway_status``, and the orchestrator ops (ADR-011): 
 ``orchestrator_run`` (synchronous; needs policyd, like ``run_tool``),
-``orchestrator_status`` (read-only memory read, no policyd needed),
+``orchestrator_run_async`` (returns a run_id immediately, runs on a
+worker thread; ADR-017), ``orchestrator_stop`` (sets a run's stop
+event, or every running run's), ``orchestrator_status`` (read-only
+memory read, no policyd needed; also reports the async registry),
 ``orchestrator_retry`` (needs policyd). The orchestrator ops build
 an :class:`core.orchestrator.Orchestrator` on this daemon's Gateway
 + a Runtime over the same PolicyClient as ``run_tool`` — so every
@@ -50,6 +53,8 @@ import secrets
 import signal
 import socket
 import threading
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +72,41 @@ from .transport import (
     send_message,
 )
 from cli._compat import resolve_allowed_roots  # noqa: E402  (stdlib-only module)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _stored_workspace_roots(state_dir: Path) -> list[str]:
+    """Workspace paths stored in ``<state_dir>/workspaces.json`` (ADR-017).
+
+    Best effort: a missing, corrupt, or non-list file is ignored, as
+    are entries without a string ``"path"``. Each path is resolved so
+    it joins the daemon's operator-granted roots. A workspace added
+    while the daemon runs takes effect after a daemon restart — the
+    web UI says so plainly.
+    """
+    try:
+        data = json.loads(
+            (Path(state_dir) / "workspaces.json").read_text(
+                encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    roots: list[str] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        try:
+            roots.append(str(Path(path).expanduser().resolve()))
+        except (OSError, RuntimeError):
+            roots.append(path)
+    return roots
 
 
 def _token_scope_folders(token: Any) -> list[str]:
@@ -236,10 +276,23 @@ class Daemon:
     ):
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        # Async run registry (ADR-017): run_id -> entry. Entries are
+        # kept after the run finishes (the summary is also in Memory
+        # via Orchestrator._record_run); the public view in
+        # _public_run() strips the orchestrator object + stop event.
+        self._runs: dict[str, dict] = {}
+        self._runs_lock = threading.Lock()
         # R-031: the operator's grant, fixed at startup — default is
         # the working directory only. Client tokens scoped outside
         # these roots are refused (see _token_within_allowed_roots).
-        self.allowed_roots = resolve_allowed_roots(allowed_roots)
+        # ADR-017: workspaces stored in workspaces.json join the
+        # startup roots (dedupe via resolve_allowed_roots' sorted
+        # set); a workspace added while the daemon runs takes effect
+        # after a daemon restart.
+        stored_roots = _stored_workspace_roots(self.state_dir)
+        explicit = [str(p) for p in allowed_roots] if allowed_roots else []
+        self.allowed_roots = resolve_allowed_roots(
+            explicit + stored_roots or None)
         self.sock_path = self.state_dir / "daemon.sock"
         # Windows address (unused on POSIX; the live transport there is
         # the socket above). Kept as the pipe path so callers can tell
@@ -398,6 +451,68 @@ class Daemon:
         except Exception:
             return False
 
+    def _restricted_error(self) -> str | None:
+        """Kill-switch / read-only refusal reason, or None.
+
+        New runs are refused while killed or read-only (ADR-017
+        rule 3); the kill switch wins when both are set.
+        """
+        if self._policyd_killed():
+            return "kill switch active"
+        if self.is_readonly():
+            return "read-only mode"
+        return None
+
+    # -- async run registry (ADR-017) ------------------------------------
+
+    def _public_run(self, entry: dict) -> dict:
+        """Registry entry without the orchestrator object / stop event."""
+        view = {
+            "run_id": entry["run_id"],
+            "task": entry["task"],
+            "mode": entry["mode"],
+            "status": entry["status"],
+            "started_at": entry["started_at"],
+        }
+        if "summary" in entry:
+            view["summary"] = entry["summary"]
+        if "error" in entry:
+            view["error"] = entry["error"]
+        return view
+
+    def _run_async_worker(self, entry: dict, orchestrator: Any, task: str,
+                          sensitivity: str, mode: str, run_id: str) -> None:
+        """Background thread for one ``orchestrator_run_async`` run.
+
+        The run stops cooperatively: ``should_stop`` is true when the
+        run was stopped, the kill switch is set, or read-only is set
+        (ADR-017 rule 3). The registry entry keeps the outcome; the
+        summary is also in Memory via ``Orchestrator._record_run``.
+        """
+        stop_event = entry["stop"]
+
+        def should_stop() -> bool:
+            return (stop_event.is_set() or self._policyd_killed()
+                    or self.is_readonly())
+
+        try:
+            summary = orchestrator.run(
+                task, sensitivity, mode=mode, run_id=run_id,
+                should_stop=should_stop)
+        except Exception as exc:
+            with self._runs_lock:
+                entry["status"] = "failed"
+                entry["error"] = str(exc)
+            return
+        with self._runs_lock:
+            entry["summary"] = summary
+            if summary.get("stopped"):
+                entry["status"] = "stopped"
+            elif summary.get("ok"):
+                entry["status"] = "done"
+            else:
+                entry["status"] = "failed"
+
     # -- orchestrator (Phase 3, ADR-011) --------------------------------
 
     def _orchestrator(self, request: dict) -> Any:
@@ -410,9 +525,11 @@ class Daemon:
         calls), ``workspace`` (project root; defaults to the daemon's
         cwd), ``architect`` / ``workers`` (provider overrides),
         ``project`` (memory key prefix; defaults to the workspace
-        name). Raises ValueError/TypeError for bad config (unknown
-        architect, non-list workers, unusable workspace) — the caller
-        turns those into ``{"ok": False, "error": ...}``.
+        name), ``run_id`` (optional: recorded on the instance so the
+        async registry and the run agree on the id). Raises
+        ValueError/TypeError for bad config (unknown architect,
+        non-list workers, unusable workspace) — the caller turns
+        those into ``{"ok": False, "error": ...}``.
         """
         from core.memory import Memory
         from core.orchestrator import Orchestrator
@@ -430,7 +547,7 @@ class Daemon:
             self.state_dir, self._policy_client(), self.registry,
             gateway=self.gateway,
         )
-        return Orchestrator(
+        orchestrator = Orchestrator(
             gateway=self.gateway,
             runtime=runtime,
             memory=Memory(self.state_dir),
@@ -441,6 +558,10 @@ class Daemon:
             workers=workers,
             project=request.get("project"),
         )
+        run_id = request.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            orchestrator.run_id = run_id
+        return orchestrator
 
     # -- request handling -------------------------------------------------
 
@@ -459,6 +580,7 @@ class Daemon:
                 "killed": self._policyd_killed() if reachable else False,
                 "policyd_reachable": reachable,
                 "readonly": self.is_readonly(),
+                "allowed_roots": list(self.allowed_roots),
             }
         if op == "readonly_get":
             return {"ok": True, "readonly": self.is_readonly()}
@@ -548,6 +670,10 @@ class Daemon:
             if sensitivity not in ("public", "personal", "secret"):
                 return {"ok": False,
                         "error": "sensitivity must be public/personal/secret"}
+            mode = request.get("mode") or "ask"
+            if mode not in ("look", "ask", "every"):
+                return {"ok": False,
+                        "error": "mode must be look/ask/every"}
             # R-031: same operator-grant check as run_tool — the
             # orchestrator runs tools with this token too.
             outside = self._token_within_allowed_roots(request.get("token"))
@@ -556,6 +682,10 @@ class Daemon:
                         "error": "token scope outside daemon allowed roots: "
                                  f"{outside} (restart the daemon with "
                                  "--allowed-root to grant it)"}
+            # ADR-017 rule 3: no new run while killed or read-only.
+            restricted = self._restricted_error()
+            if restricted is not None:
+                return {"ok": False, "error": restricted}
             if not self._policyd_reachable():
                 return {"ok": False, "error": "policyd unavailable"}
             try:
@@ -565,29 +695,114 @@ class Daemon:
             # Synchronous: each connection runs in its own thread, so a
             # long model run blocks only this connection. The returned
             # summary's own "ok" is the run outcome; the outer "ok"
-            # says the op executed.
+            # says the op executed. The run also stops cooperatively
+            # if the kill switch or read-only is set mid-run.
             return {"ok": True,
-                    "run": orchestrator.run(task, sensitivity)}
+                    "run": orchestrator.run(
+                        task, sensitivity, mode=mode,
+                        should_stop=lambda: (
+                            self._policyd_killed()
+                            or self.is_readonly()))}
+        if op == "orchestrator_run_async":
+            # Same validation as orchestrator_run, plus the kill /
+            # read-only refusal; returns a run_id immediately and
+            # runs the task on a worker thread (ADR-017).
+            task = request.get("task")
+            if not isinstance(task, str) or not task.strip():
+                return {"ok": False, "error": "orchestrator_run needs task: <string>"}
+            sensitivity = request.get("sensitivity") or "public"
+            if sensitivity not in ("public", "personal", "secret"):
+                return {"ok": False,
+                        "error": "sensitivity must be public/personal/secret"}
+            mode = request.get("mode") or "ask"
+            if mode not in ("look", "ask", "every"):
+                return {"ok": False,
+                        "error": "mode must be look/ask/every"}
+            outside = self._token_within_allowed_roots(request.get("token"))
+            if outside is not None:
+                return {"ok": False,
+                        "error": "token scope outside daemon allowed roots: "
+                                 f"{outside} (restart the daemon with "
+                                 "--allowed-root to grant it)"}
+            restricted = self._restricted_error()
+            if restricted is not None:
+                return {"ok": False, "error": restricted}
+            if not self._policyd_reachable():
+                return {"ok": False, "error": "policyd unavailable"}
+            run_id = uuid.uuid4().hex[:12]
+            async_request = dict(request)
+            async_request["run_id"] = run_id
+            try:
+                orchestrator = self._orchestrator(async_request)
+            except (ValueError, TypeError) as exc:
+                return {"ok": False, "error": str(exc)}
+            entry = {
+                "run_id": run_id,
+                "task": task,
+                "mode": mode,
+                "status": "running",
+                "started_at": _now_iso(),
+                "orchestrator": orchestrator,
+                "stop": threading.Event(),
+            }
+            with self._runs_lock:
+                self._runs[run_id] = entry
+            thread = threading.Thread(
+                target=self._run_async_worker,
+                args=(entry, orchestrator, task, sensitivity, mode,
+                      run_id),
+                daemon=True)
+            thread.start()
+            return {"ok": True, "run_id": run_id}
+        if op == "orchestrator_stop":
+            # Stop one run (run_id) or every running run (no run_id).
+            # Stopping must work even while killed / read-only — that
+            # is the point — so there is no restricted check here.
+            run_id = request.get("run_id")
+            if isinstance(run_id, str) and run_id:
+                with self._runs_lock:
+                    entry = self._runs.get(run_id)
+                    if entry is None:
+                        return {"ok": False, "error": "no such run"}
+                    entry["stop"].set()
+                return {"ok": True, "stopped": [run_id]}
+            with self._runs_lock:
+                stopped = [rid for rid, entry in self._runs.items()
+                           if entry.get("status") == "running"]
+                for rid in stopped:
+                    self._runs[rid]["stop"].set()
+            return {"ok": True, "stopped": stopped}
         if op == "orchestrator_status":
             from core.memory import Memory
 
-            memory = Memory(self.state_dir)
             run_id = request.get("run_id")
             if isinstance(run_id, str) and run_id:
+                # The registry knows running runs (and finished runs
+                # with their summary) before Memory does.
+                with self._runs_lock:
+                    entry = self._runs.get(run_id)
+                    entry = dict(entry) if entry is not None else None
+                if entry is not None:
+                    return {"ok": True, "run": self._public_run(entry)}
+                memory = Memory(self.state_dir)
                 stored = memory.get(f"orchestrator:run:{run_id}")
                 if not isinstance(stored, dict):
                     return {"ok": False,
                             "error": f"no stored run: {run_id!r}"}
                 return {"ok": True, "run": stored}
             project = request.get("project")
-            if not isinstance(project, str) or not project:
-                return {"ok": False,
-                        "error": "orchestrator_status needs run_id or project"}
-            stored = memory.get(f"orchestrator:{project}:last_run")
-            if not isinstance(stored, dict):
-                return {"ok": False,
-                        "error": f"no stored run for project: {project!r}"}
-            return {"ok": True, "run": stored}
+            if isinstance(project, str) and project:
+                memory = Memory(self.state_dir)
+                stored = memory.get(f"orchestrator:{project}:last_run")
+                if not isinstance(stored, dict):
+                    return {"ok": False,
+                            "error": f"no stored run for project: {project!r}"}
+                return {"ok": True, "run": stored}
+            # Neither run_id nor project: list the registry.
+            with self._runs_lock:
+                runs = [self._public_run(dict(entry))
+                        for entry in self._runs.values()]
+            return {"ok": True, "runs": runs}
         if op == "orchestrator_retry":
             run_id = request.get("run_id")
             if not isinstance(run_id, str) or not run_id:
@@ -606,6 +821,10 @@ class Daemon:
                         "error": "token scope outside daemon allowed roots: "
                                  f"{outside} (restart the daemon with "
                                  "--allowed-root to grant it)"}
+            # ADR-017 rule 3: no new run while killed or read-only.
+            restricted = self._restricted_error()
+            if restricted is not None:
+                return {"ok": False, "error": restricted}
             if not self._policyd_reachable():
                 return {"ok": False, "error": "policyd unavailable"}
             try:

@@ -195,6 +195,82 @@ def handle_request(
         if op == "unkill":
             engine.set_kill(False)
             return {"ok": True, "killed": False}
+        if op == "record_settings_change":
+            # ADR-017 rule 1: every Settings change is policyd-mediated
+            # and audited. Details carry names/ids only — never secret
+            # values (see PolicyEngine.record_settings_change).
+            details = request.get("details")
+            if details is not None and not isinstance(details, dict):
+                raise ValueError("details must be a dict if given")
+            entry = engine.record_settings_change(
+                str(request.get("action", "")), details
+            )
+            return {"ok": True, "entry": entry}
+        if op == "deny_request":
+            # ADR-017 rule 5: a human denial records a policy_decision
+            # entry, which drops the item from the derived pending list.
+            level = request.get("level")
+            entry = engine.deny_request(
+                str(request.get("token_id", "")),
+                str(request.get("tool_name", "")),
+                int(level) if level is not None else None,
+                str(request.get("arg_hash", "")),
+            )
+            return {"ok": True, "entry": entry}
+        if op == "record_approval_needed":
+            # ADR-017 "every" mode: each integrate waits for its exact
+            # approval; this denial-shaped entry surfaces the wait.
+            entry = engine.record_approval_needed(
+                str(request.get("token_id", "")),
+                str(request.get("tool_name", "")),
+                int(request.get("level", 0)),
+                dict(request.get("args"))
+                if isinstance(request.get("args"), dict)
+                else None,
+            )
+            return {"ok": True, "entry": entry}
+        if op == "has_approval":
+            # Read-only: reports whether a live exact-call approval
+            # exists, without recording anything.
+            level = request.get("level")
+            args = request.get("args")
+            return {
+                "ok": True,
+                "has_approval": engine.has_approval(
+                    str(request.get("token_id", "")),
+                    str(request.get("tool_name", "")),
+                    int(level) if level is not None else None,
+                    dict(args) if isinstance(args, dict) else None,
+                ),
+            }
+        if op == "set_tool_disabled":
+            disabled = request.get("disabled")
+            if not isinstance(disabled, bool):
+                raise ValueError("set_tool_disabled needs disabled: true/false")
+            result = engine.set_tool_disabled(
+                str(request.get("tool_name", "")), disabled
+            )
+            return {"ok": True, **result}
+        if op == "list_disabled_tools":
+            return {"ok": True, "disabled_tools": engine.list_disabled_tools()}
+        if op == "list_workspaces":
+            return {"ok": True, "workspaces": engine.list_workspaces()}
+        if op == "set_workspace":
+            entry = engine.set_workspace(
+                str(request.get("path", "")),
+                str(request.get("access", "")),
+            )
+            return {"ok": True, "workspace": entry}
+        if op == "remove_workspace":
+            removed = engine.remove_workspace(str(request.get("path", "")))
+            return {"ok": True, "removed": removed}
+        if op == "get_ui_settings":
+            return {"ok": True, "settings": engine.get_ui_settings()}
+        if op == "set_ui_setting":
+            settings = engine.set_ui_setting(
+                str(request.get("key", "")), request.get("value")
+            )
+            return {"ok": True, "settings": settings}
         if op == "status":
             return {
                 "ok": True,

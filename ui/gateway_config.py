@@ -50,6 +50,7 @@ __all__ = [
     "read_raw_config",
     "write_orchestrator_config",
     "write_provider_entry",
+    "remove_provider_entry",
 ]
 
 #: Entry fields that would carry an actual key value. A provider entry
@@ -274,3 +275,38 @@ def write_provider_entry(entry: dict, path: str | Path | None = None) -> dict:
         if config.name == name:
             return asdict(config)
     raise ValueError(f"provider {name!r} was not written")
+
+
+def remove_provider_entry(name: str, path: str | Path | None = None) -> list[dict]:
+    """Remove one provider entry from ``gateway.json`` (ADR-017).
+
+    ``name`` must be a non-empty string naming an existing entry;
+    a missing name raises ValueError and nothing is written. All
+    other entries and top-level keys are preserved verbatim.
+    Publishing uses the same validate-then-replace discipline as the
+    other writers (shared ``_publish_config``): both loaders must
+    accept the new file, the previous file is kept as ``.bak``, the
+    written file is 0600. Returns the loader-validated list of the
+    REMAINING providers (``dataclasses.asdict`` of each loaded
+    ``ProviderConfig``).
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("provider entry needs a non-empty string 'name'")
+    name = name.strip()
+    target = Path(path) if path is not None else gateway_config_file_path()
+    raw = read_raw_config(target)  # ValueError on corrupt file: nothing written.
+    if not target.is_file():
+        raise ValueError(f"provider {name!r} not found")
+    data = copy.deepcopy(raw)
+    providers = data.get("providers")
+    if not isinstance(providers, list):
+        raise ValueError("gateway config 'providers' must be a list")
+    remaining = [p for p in providers
+                 if not (isinstance(p, dict) and p.get("name") == name)]
+    if len(remaining) == len(providers):
+        raise ValueError(f"provider {name!r} not found")
+    data["providers"] = remaining
+
+    _publish_config(data, target)
+    # Loader-validated provider dicts, read back from the live file.
+    return [asdict(c) for c in load_gateway_configs(str(target))]

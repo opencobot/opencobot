@@ -26,6 +26,7 @@ Security notes (ADR-011, risks R-026–R-028):
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,12 @@ _SENSITIVITY_STRICTNESS = {"public": 1, "personal": 2, "secret": 3}
 #: subtask failed". ``Gateway.complete`` reports exactly these phrases
 #: when the fallback chain is exhausted.
 _TRANSIENT_MARKERS = ("budget exceeded", "no provider available", "cooldown")
+
+#: "every"-mode approval wait (ADR-017): how often to re-check for a
+#: live exact approval, and the bound on the whole wait — the 600 s
+#: approval lifetime. Module constants so tests can patch them.
+APPROVAL_WAIT_POLL_SECONDS = 2
+APPROVAL_WAIT_TIMEOUT_SECONDS = 600
 
 _ORCHESTRATOR_KEY = "orchestrator"
 
@@ -623,10 +630,174 @@ class Orchestrator:
             return None
         return candidates[winner]
 
+    # -- run helpers (ADR-017: modes, stop, approval wait) ------------
+
+    def _token_id(self) -> str | None:
+        """The run token's id, or None when the token carries none."""
+        if isinstance(self.token, dict):
+            return self.token.get("token_id")
+        return None
+
+    @staticmethod
+    def _is_stopped(should_stop: Any) -> bool:
+        """True when the caller-supplied stop predicate says stop.
+
+        A predicate that raises is treated as "not stopped" — a
+        broken stop check must not fail a run that is otherwise
+        proceeding (the daemon's own predicate never raises: its
+        checks fail closed to False).
+
+        Residual (ADR-017, stated plainly): a run blocked inside a
+        single ``gateway.complete()`` call cannot be interrupted
+        until that call returns — there is no gateway cancellation.
+        These checks cover between-subtask, pre-integrate, and the
+        approval wait only.
+        """
+        if should_stop is None:
+            return False
+        try:
+            return bool(should_stop())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _stopped_record(subtask: dict, sensitivity: str) -> dict:
+        """A run-record entry for a subtask that never started."""
+        return {
+            "title": subtask.get("title"),
+            "provider_hint": subtask.get("provider"),
+            "sensitivity": subtask.get("sensitivity", sensitivity),
+            "status": "stopped",
+            "subtask": subtask,
+        }
+
+    @staticmethod
+    def _has_approval_safe(has_approval: Any, token_id: Any, tool: str,
+                           level: int, args: dict) -> bool:
+        """One has_approval probe; an error reads as "not approved"."""
+        try:
+            return bool(has_approval(token_id, tool, level, args))
+        except Exception:
+            return False
+
+    def _wait_for_approval(self, has_approval: Any, token_id: Any,
+                           tool: str, level: int, args: dict,
+                           should_stop: Any) -> str:
+        """Poll ``has_approval`` until approved, timed out, or stopped.
+
+        Returns ``"approved"``, ``"timeout"`` or ``"stopped"``. The
+        wait is bounded by the approval lifetime
+        (``APPROVAL_WAIT_TIMEOUT_SECONDS``); the approval's argument
+        hash still matches afterwards because the same worker output
+        is integrated from memory (ADR-017 (g)).
+        """
+        deadline = time.monotonic() + APPROVAL_WAIT_TIMEOUT_SECONDS
+        while True:
+            if self._is_stopped(should_stop):
+                return "stopped"
+            if self._has_approval_safe(has_approval, token_id, tool,
+                                       level, args):
+                return "approved"
+            if time.monotonic() >= deadline:
+                return "timeout"
+            time.sleep(APPROVAL_WAIT_POLL_SECONDS)
+
+    def _await_approval_and_integrate(self, candidate: dict,
+                                      sensitivity: str,
+                                      should_stop: Any) -> str:
+        """"every"-mode integrate: wait for the exact approval, then
+        integrate with the same output text still in memory.
+
+        Returns ``"integrated"``, ``"failed"``, ``"needs_approval"``
+        or ``"stopped"``; the candidate's record carries the outcome
+        (``tool``/``level`` on needs_approval, so the UI can show
+        what to approve). Fail closed throughout: no ``has_approval``
+        method on the runtime's policy object means no integrate,
+        ever — the subtask is needs_approval, not silently written.
+        """
+        record = candidate["record"]
+        subtask = candidate["subtask"]
+        output_text = candidate["output"]
+        verdict = candidate["verdict"]
+        token_id = self._token_id()
+        output = subtask.get("output") or {}
+        path = output.get("path") or ""
+        target = self._resolve_in_workspace(path)
+        if target is None:
+            record["status"] = "failed"
+            record["error"] = (
+                "refusing to integrate outside the workspace: "
+                f"{path!r}")
+            return "failed"
+        tool = "write_file" if target.exists() else "create_file"
+        level = 2  # write_file / create_file are Level 2
+        args = {"path": str(target), "content": output_text}
+        policy = (getattr(self.runtime, "policy", None)
+                  if self.runtime is not None else None)
+        has_approval = (getattr(policy, "has_approval", None)
+                        if policy is not None else None)
+        if not callable(has_approval):
+            record["status"] = "needs_approval"
+            record["tool"] = tool
+            record["level"] = level
+            return "needs_approval"
+        if not self._has_approval_safe(has_approval, token_id, tool,
+                                       level, args):
+            # Record the request first (policyd op
+            # record_approval_needed, via getattr so this tree — which
+            # predates the policy layer's method — still runs): the
+            # pending-approvals list is derived from that audit entry.
+            # A missing recorder is not fatal: the wait still happens
+            # and the integrate still does not happen unapproved.
+            record_needed = getattr(policy, "record_approval_needed",
+                                    None)
+            if callable(record_needed):
+                try:
+                    record_needed(token_id, tool, level, args)
+                except Exception:
+                    pass
+            outcome = self._wait_for_approval(
+                has_approval, token_id, tool, level, args, should_stop)
+            if outcome == "stopped":
+                record["status"] = "stopped"
+                return "stopped"
+            if outcome == "timeout":
+                record["status"] = "needs_approval"
+                record["tool"] = tool
+                record["level"] = level
+                return "needs_approval"
+        outcome = self.integrate(subtask, output_text, verdict)
+        record["integration"] = outcome
+        if outcome.get("ok") and outcome.get("integrated"):
+            record["status"] = "integrated"
+            return "integrated"
+        record["status"] = "failed"
+        record["error"] = outcome.get("error")
+        return "failed"
+
     # -- full run ------------------------------------------------------
 
-    def run(self, task: str, sensitivity: str | None = None) -> dict:
+    def run(self, task: str, sensitivity: str | None = None,
+            mode: str = "ask", run_id: str | None = None,
+            should_stop: Any = None) -> dict:
         """Decompose, dispatch, verify and integrate one task.
+
+        ``mode`` is ``"look"`` (file outputs are skipped, never
+        integrated; text subtasks complete normally), ``"ask"``
+        (today's behaviour) or ``"every"`` (each integrate waits for
+        a live exact approval — see
+        :meth:`_await_approval_and_integrate` — bounded by the
+        approval lifetime). ``run_id`` defaults to a fresh
+        12-hex id. ``should_stop`` is an optional callable returning
+        bool (None = never stop), checked at the top of the subtask
+        loop (before each dispatch), after each dispatch/verify, and
+        before each integrate (and inside the "every"-mode approval
+        wait). When it fires, the run stops: subtasks that never
+        started — and, at the pre-integrate check, the candidate
+        being integrated — are marked ``"stopped"``, the summary
+        carries ``"stopped": True``, and the run record is stored.
+        A subtask whose dispatch/verify already finished keeps the
+        status it earned; only the subtasks after it are stopped.
 
         Failed verification gets one re-dispatch with the verification
         evidence as feedback; a second failure is reported, never
@@ -634,12 +805,22 @@ class Orchestrator:
         are ``queued`` and the run continues with the others; subtasks
         needing approval are recorded, never auto-approved.
         """
+        if mode not in ("look", "ask", "every"):
+            raise ValueError("mode must be look/ask/every")
         sensitivity = (sensitivity or self.sensitivity).lower()
-        run_id = uuid.uuid4().hex[:12]
+        run_id = run_id or uuid.uuid4().hex[:12]
+        token_id = self._token_id()
         subtasks = self.decompose(task, sensitivity)
         records: list[dict] = []
         passing_files: dict[str, list[dict]] = {}
-        for subtask in subtasks:
+        stopped = False
+        for index, subtask in enumerate(subtasks):
+            if self._is_stopped(should_stop):
+                stopped = True
+                for remaining in subtasks[index:]:
+                    records.append(
+                        self._stopped_record(remaining, sensitivity))
+                break
             record: dict = {
                 "title": subtask.get("title"),
                 "provider_hint": subtask.get("provider"),
@@ -660,70 +841,103 @@ class Orchestrator:
                     record["cost_estimate"] = result.get("cost_estimate")
                 else:
                     record["error"] = result.get("error")
-                continue
-            output_text = result["output"]
-            verdict = self.verify(subtask, output_text, sensitivity)
-            record["verdict"] = verdict
-            if not verdict["passed"]:
-                # One re-dispatch with the evidence as feedback.
-                retry = self.dispatch(
-                    subtask, sensitivity,
-                    feedback=verdict.get("evidence", ""))
-                record["retry_dispatch"] = {
-                    k: v for k, v in retry.items() if k != "output"}
-                if retry["status"] != "done":
-                    record["status"] = retry["status"]
-                    record["error"] = retry.get("error") or retry.get("reason")
-                    continue
-                output_text = retry["output"]
-                record["worker"] = retry.get("worker")
+            else:
+                output_text = result["output"]
                 verdict = self.verify(subtask, output_text, sensitivity)
                 record["verdict"] = verdict
                 if not verdict["passed"]:
-                    record["status"] = "failed"
-                    record["error"] = (
-                        "verification failed twice: "
-                        f"{verdict.get('evidence', '')}")
-                    continue
-            record["output"] = output_text
-            if (subtask.get("output") or {}).get("kind") == "file":
-                path = (subtask["output"] or {}).get("path") or ""
-                key = self._workspace_key(path)
-                if key is None:
-                    record["status"] = "failed"
-                    record["error"] = (
-                        "refusing to integrate outside the workspace: "
-                        f"{path!r}")
-                    continue
-                passing_files.setdefault(key, []).append({
-                    "record": record, "subtask": subtask,
-                    "output": output_text, "verdict": verdict,
-                    "worker": record.get("worker"),
-                })
-                record["status"] = "verified"
-            else:
-                record["status"] = "done"
+                    # One re-dispatch with the evidence as feedback.
+                    retry = self.dispatch(
+                        subtask, sensitivity,
+                        feedback=verdict.get("evidence", ""))
+                    record["retry_dispatch"] = {
+                        k: v for k, v in retry.items() if k != "output"}
+                    if retry["status"] != "done":
+                        record["status"] = retry["status"]
+                        record["error"] = (retry.get("error")
+                                           or retry.get("reason"))
+                    else:
+                        output_text = retry["output"]
+                        record["worker"] = retry.get("worker")
+                        verdict = self.verify(subtask, output_text,
+                                              sensitivity)
+                        record["verdict"] = verdict
+                        if not verdict["passed"]:
+                            record["status"] = "failed"
+                            record["error"] = (
+                                "verification failed twice: "
+                                f"{verdict.get('evidence', '')}")
+                if record["status"] == "pending":
+                    # Verification passed (first try or retry).
+                    record["output"] = output_text
+                    if (subtask.get("output") or {}).get("kind") == "file":
+                        if mode == "look":
+                            record["status"] = "skipped"
+                            record["reason"] = "skipped (Look only)"
+                        else:
+                            path = (subtask["output"] or {}).get("path") or ""
+                            key = self._workspace_key(path)
+                            if key is None:
+                                record["status"] = "failed"
+                                record["error"] = (
+                                    "refusing to integrate outside the "
+                                    f"workspace: {path!r}")
+                            else:
+                                passing_files.setdefault(key, []).append({
+                                    "record": record, "subtask": subtask,
+                                    "output": output_text,
+                                    "verdict": verdict,
+                                    "worker": record.get("worker"),
+                                })
+                                record["status"] = "verified"
+                    else:
+                        record["status"] = "done"
+            if self._is_stopped(should_stop):
+                # After dispatch/verify: this subtask keeps the status
+                # it earned; the ones after it never start.
+                stopped = True
+                for remaining in subtasks[index + 1:]:
+                    records.append(
+                        self._stopped_record(remaining, sensitivity))
+                break
         # Integrate passing file outputs; conflicts resolve to one winner.
-        for path, candidates in passing_files.items():
-            chosen = candidates
-            if len(candidates) > 1:
-                winner = self.resolve_conflicts(candidates, sensitivity)
-                if winner is None:
+        if not stopped:
+            chosen_all: list[dict] = []
+            for path, candidates in passing_files.items():
+                chosen = candidates
+                if len(candidates) > 1:
+                    winner = self.resolve_conflicts(candidates, sensitivity)
+                    if winner is None:
+                        for candidate in candidates:
+                            candidate["record"]["status"] = "failed"
+                            candidate["record"]["error"] = (
+                                "conflict could not be resolved; "
+                                "nothing integrated for this file")
+                        continue
                     for candidate in candidates:
-                        candidate["record"]["status"] = "failed"
-                        candidate["record"]["error"] = (
-                            "conflict could not be resolved; "
-                            "nothing integrated for this file")
-                    continue
-                for candidate in candidates:
-                    if candidate is not winner:
-                        candidate["record"]["status"] = "conflict_lost"
-                        candidate["record"]["error"] = (
-                            "another worker's output was chosen for "
-                            f"{path!r}")
-                chosen = [winner]
-            for candidate in chosen:
+                        if candidate is not winner:
+                            candidate["record"]["status"] = "conflict_lost"
+                            candidate["record"]["error"] = (
+                                "another worker's output was chosen for "
+                                f"{path!r}")
+                    chosen = [winner]
+                chosen_all.extend(chosen)
+            for position, candidate in enumerate(chosen_all):
                 record = candidate["record"]
+                if self._is_stopped(should_stop):
+                    stopped = True
+                    for rest in chosen_all[position:]:
+                        rest["record"]["status"] = "stopped"
+                    break
+                if mode == "every":
+                    outcome = self._await_approval_and_integrate(
+                        candidate, sensitivity, should_stop)
+                    if outcome == "stopped":
+                        stopped = True
+                        for rest in chosen_all[position + 1:]:
+                            rest["record"]["status"] = "stopped"
+                        break
+                    continue
                 outcome = self.integrate(
                     candidate["subtask"], candidate["output"],
                     candidate["verdict"])
@@ -733,12 +947,17 @@ class Orchestrator:
                 else:
                     record["status"] = "failed"
                     record["error"] = outcome.get("error")
-        summary = self._summarize(run_id, task, sensitivity, records)
-        self._record_run(run_id, task, sensitivity, summary, records)
+        summary = self._summarize(run_id, task, sensitivity, records,
+                                  mode=mode, token_id=token_id,
+                                  stopped=stopped)
+        self._record_run(run_id, task, sensitivity, summary, records,
+                         mode=mode, token_id=token_id, stopped=stopped)
         return summary
 
     def _summarize(
-        self, run_id: str, task: str, sensitivity: str, records: list[dict]
+        self, run_id: str, task: str, sensitivity: str, records: list[dict],
+        mode: str = "ask", token_id: str | None = None,
+        stopped: bool = False,
     ) -> dict:
         """Build the run summary (no output text is stored)."""
         def titles(status: str) -> list[str]:
@@ -747,9 +966,18 @@ class Orchestrator:
         failed = titles("failed")
         queued = titles("queued")
         needs_approval = titles("needs_approval")
-        ok = not failed and not queued and not needs_approval
+        stopped_titles = titles("stopped")
+        ok = (not failed and not queued and not needs_approval
+              and not stopped)
         error = None
-        if failed:
+        if stopped:
+            if stopped_titles:
+                error = ("run stopped: "
+                         f"{len(stopped_titles)} subtask(s) stopped: "
+                         f"{', '.join(stopped_titles)}")
+            else:
+                error = "run stopped"
+        elif failed:
             error = f"{len(failed)} subtask(s) failed: {', '.join(failed)}"
         elif queued:
             error = f"{len(queued)} subtask(s) queued: {', '.join(queued)}"
@@ -761,6 +989,9 @@ class Orchestrator:
             "run_id": run_id,
             "task": task,
             "sensitivity": sensitivity,
+            "mode": mode,
+            "token_id": token_id,
+            "stopped": bool(stopped),
             "integrated": titles("integrated"),
             "done": titles("done"),
             "failed": failed,
@@ -778,6 +1009,8 @@ class Orchestrator:
     def _record_run(
         self, run_id: str, task: str, sensitivity: str,
         summary: dict, records: list[dict],
+        mode: str = "ask", token_id: str | None = None,
+        stopped: bool = False,
     ) -> None:
         """Record the run in memory (best effort; never fails a run).
 
@@ -812,14 +1045,24 @@ class Orchestrator:
             if isinstance(verdict, dict):
                 verdict["evidence"] = ""
         try:
+            # NOTE: "token_id" is NOT a top-level key here on purpose:
+            # Memory._check_no_secrets rejects any top-level key
+            # containing "token", so the id lives inside "summary"
+            # (the nested dict is not subject to that check) — the
+            # stored record still carries mode/token_id/stopped, via
+            # its summary plus the top-level mode/stopped fields.
             self.memory.store(f"orchestrator:run:{run_id}", {
                 "run_id": run_id, "task": task, "sensitivity": sensitivity,
+                "mode": mode,
+                "stopped": bool(stopped),
                 "ts": _now_iso(), "summary": stored_summary,
                 "subtasks": stored_subtasks,
             })
             self.memory.store(f"orchestrator:{self.project}:last_run", {
                 "run_id": run_id, "task": task, "ts": _now_iso(),
                 "summary": stored_summary,
+                "mode": mode,
+                "stopped": bool(stopped),
             })
         except Exception:
             pass
@@ -877,7 +1120,9 @@ class Orchestrator:
             stored["summary"] = self._summarize(
                 run_id, task, sensitivity,
                 [{"title": s.get("title"), "status": s.get("status")}
-                 for s in stored.get("subtasks", [])])
+                 for s in stored.get("subtasks", [])],
+                mode=stored.get("mode", "ask"),
+                token_id=(stored.get("summary") or {}).get("token_id"))
             stored["ts"] = _now_iso()
             self.memory.store(f"orchestrator:run:{run_id}", stored)
         except Exception:

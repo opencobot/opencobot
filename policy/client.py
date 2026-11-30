@@ -327,3 +327,108 @@ class PolicyClient:
         """Return ``{valid, errors}`` for the daemon's audit log."""
         reply = self._request("audit_verify")
         return {"valid": bool(reply["valid"]), "errors": list(reply["errors"])}
+
+    # -- ADR-017 Settings API (mirrors PolicyEngine) ----------------------
+    def record_settings_change(
+        self, action: str, details: dict | None = None
+    ) -> dict:
+        """Append a ``settings_changed`` audit event via policyd.
+
+        ``details`` carries names/ids only — never secret values.
+        Returns the stored audit entry.
+        """
+        reply = self._request(
+            "record_settings_change", action=action, details=details or {}
+        )
+        return dict(reply["entry"])
+
+    def deny_request(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int | None,
+        arg_hash: str,
+    ) -> dict:
+        """Record a human denial; returns the stored ``policy_decision``
+        entry (allowed False, needs_approval True)."""
+        reply = self._request(
+            "deny_request",
+            token_id=token_id,
+            tool_name=tool_name,
+            level=level,
+            arg_hash=arg_hash,
+        )
+        return dict(reply["entry"])
+
+    def record_approval_needed(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int,
+        args: dict | None = None,
+    ) -> dict:
+        """Record an "every"-mode approval wait; returns the stored
+        ``policy_decision`` entry."""
+        reply = self._request(
+            "record_approval_needed",
+            token_id=token_id,
+            tool_name=tool_name,
+            level=level,
+            args=args or {},
+        )
+        return dict(reply["entry"])
+
+    def has_approval(
+        self,
+        token_id: str,
+        tool_name: str,
+        level: int | None = None,
+        args: dict | None = None,
+    ) -> bool:
+        """True when a live exact-call approval exists (read-only)."""
+        reply = self._request(
+            "has_approval",
+            token_id=token_id,
+            tool_name=tool_name,
+            level=level,
+            args=args or {},
+        )
+        return bool(reply["has_approval"])
+
+    def set_tool_disabled(self, tool_name: str, disabled: bool) -> dict:
+        """Disable/re-enable a tool via policyd; returns
+        ``{"tool": ..., "disabled": ...}``."""
+        reply = self._request(
+            "set_tool_disabled", tool_name=tool_name, disabled=bool(disabled)
+        )
+        return {"tool": str(reply["tool"]), "disabled": bool(reply["disabled"])}
+
+    def list_disabled_tools(self) -> list[str]:
+        """Sorted disabled tool names via policyd."""
+        return list(self._request("list_disabled_tools")["disabled_tools"])
+
+    def list_workspaces(self) -> list[dict]:
+        """Stored workspace roots via policyd."""
+        return list(self._request("list_workspaces")["workspaces"])
+
+    def set_workspace(self, path: str, access: str) -> dict:
+        """Add/update a workspace root via policyd; returns the stored
+        entry ``{"path": ..., "access": ...}``."""
+        reply = self._request(
+            "set_workspace", path=str(path), access=access
+        )
+        return dict(reply["workspace"])
+
+    def remove_workspace(self, path: str) -> bool:
+        """Remove a workspace root via policyd; True iff removed."""
+        reply = self._request("remove_workspace", path=str(path))
+        return bool(reply["removed"])
+
+    def get_ui_settings(self) -> dict:
+        """Current UI settings via policyd."""
+        return dict(self._request("get_ui_settings")["settings"])
+
+    def set_ui_setting(self, key: str, value) -> dict:
+        """Set one UI setting via policyd; returns the full settings dict."""
+        reply = self._request("set_ui_setting", key=key, value=value)
+        return dict(reply["settings"])
