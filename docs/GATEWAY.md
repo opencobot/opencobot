@@ -6,6 +6,9 @@ endpoint, plus optional cloud) **and** to any AI/model that runs in a CLI
 (opencode, kiro-cli, gpt cli, Amazon Q CLI, OpenCode, …). Cloud providers are
 **optional**: one is usable only if the user configures it. No cloud provider
 is configured by default and no API key is read or stored by default.
+Cloud models such as ChatGPT, Claude and Gemini are added the same way — as
+user-configured providers, through their APIs or an OpenAI-compatible
+endpoint — never by default.
 
 ## Routing / work-division matrix
 

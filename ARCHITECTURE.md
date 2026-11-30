@@ -6,6 +6,8 @@ Status: Draft v0.1. Phase 1 (Linux MVP) is merged per ADR-001 (Linux-first; the 
 
 **Goals:** local-first operation; any compatible model; one tool interface across Windows, Linux and macOS; enforced safety independent of the model; verified outcomes; usable by developers (MCP, CLI, SDK) and non-technical users (desktop app, phone, voice).
 
+One more goal shapes the whole design: give computer-control (agentic) power to models that have none — local models and CLI tools such as OpenCode, GPT CLI, Amazon Q CLI and Kiro — under the same safety layer, so a user can bring every model they own, local, CLI or cloud, and put one of them in charge as the architect (see §6, ADR-011).
+
 **Non-goals:** defending against a fully compromised host or a root attacker; guaranteeing that any arbitrary model completes any task; being an operating system (OpenCobot is an automation layer on top of one).
 
 ## 2. Process model
@@ -85,6 +87,8 @@ Providers: Ollama, LM Studio, llama.cpp, vLLM, any OpenAI-compatible endpoint, o
 - Daily and monthly budgets, per-provider quotas, fallback chains with circuit breakers, graceful local-only mode.
 - Save tokens: prefer accessibility-tree text over screenshots, downscale images, summarize context, cache prompts.
 - Compile solved tasks into deterministic scripts so repeat runs need no LLM.
+
+**Multi-model orchestration (ADR-011).** A user can register every model they have — local, CLI or cloud — in one place and choose one as the architect for a task. The architect plans the work and delegates steps to the other models (workers); the gateway routes each step by capability, cost and data sensitivity, and every delegated action is still checked by `policyd` and written to the audit log. Cloud models (for example ChatGPT, Claude and Gemini) are added only by user configuration, through their APIs or an OpenAI-compatible endpoint; secret data is never routed to them.
 
 Multi-user: accounts, per-user model pools and keys, shared home-server mode, role-based access, usage metering.
 
