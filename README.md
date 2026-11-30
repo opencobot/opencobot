@@ -118,13 +118,15 @@ OpenCobot separates three things that most agent projects mix together:
 2. **Capability**: typed, verifiable tools and skills exposed through MCP, a CLI and a local API.
 3. **Safety**: a separate policy engine that decides what is allowed, independent of the model.
 
+**Agentic power for any model.** Many capable models can chat but cannot operate a computer — local models, and CLI tools such as OpenCode, GPT CLI, Amazon Q CLI and Kiro. OpenCobot gives them that power, with the same safety layer in charge. Add all of your models in one place — local, CLI, or cloud (ChatGPT, Claude, Gemini and other APIs, configured by you) — choose one as the architect, assign it work, and it plans the task and delegates steps to the other models. Every action, whoever performs it, still passes through the policy engine and the audit log (ADR-011).
+
 ## Why another computer-use agent?
 
 Good open projects already exist (for example OpenComputer, opendesk, Agent S, UI-TARS, Open Interpreter). MCP, record and replay, scheduling and local vision models are becoming common. OpenCobot focuses on what is still missing:
 
 - **Enforced, model-independent safety.** The model proposes; it never authorizes. Capability tokens, taint tracking for untrusted content, a separate low-privilege policy process, tamper-evident audit logs.
 - **Verified execution.** Every tool checks real system state (file exists, process running, command output). The agent never reports success on its own word.
-- **Policy-aware multi-model router.** Use local models for most work and escalate hard steps to cloud models, by capability, cost, quota and data sensitivity. Secret data never leaves the machine.
+- **Policy-aware multi-model router.** Use local models for most work and escalate hard steps to cloud models, by capability, cost, quota and data sensitivity. Secret data never leaves the machine. One model can act as the architect: you assign it the work, and it delegates steps to the other models you added — local, CLI or cloud.
 - **Safe remote control.** Control your laptop from your phone through an outbound-only, end-to-end encrypted channel. No open inbound ports, approvals on the phone.
 - **Signed, sandboxed skills.** Skills declare permissions and are verified before they run.
 
