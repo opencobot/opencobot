@@ -452,3 +452,21 @@ def test_windows_build_argv_leaves_exe_unwrapped(bin_dir, monkeypatch):
                                   "hello world")
     assert temp_path is None
     assert argv == [str(exe), "hello world"]
+
+
+def test_opencode_builtin_uses_stdin_and_windows_runtime_env_allowlist(monkeypatch):
+    from core.cli_providers import _scrubbed_env
+
+    cfg = builtin_cli_config("opencode")
+    assert cfg.cli_argv_template == ["run"]
+    assert cfg.cli_prompt_via == "stdin"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\tester")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-ambient-key-must-be-scrubbed")
+    env = _scrubbed_env(None, (r"C:\bin",))
+    assert env["SYSTEMROOT"] == r"C:\Windows"
+    assert env["USERPROFILE"] == r"C:\Users\tester"
+    assert "OPENAI_API_KEY" not in env
+

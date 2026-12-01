@@ -90,6 +90,16 @@ def _os_adapter():
     return linux_adapter
 
 
+def _normalized_binary_stem(argv0: str) -> str:
+    """Lower-cased binary basename without Windows script/PE extensions."""
+    name = ntpath.basename(str(argv0).replace("/", "\\")).lower()
+    for ext in (".exe", ".bat", ".cmd", ".com", ".ps1"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    return name
+
+
 def _windows_command_name(argv0: str) -> str:
     """Lower-cased argv[0] basename, drive/path and ``.exe`` stripped.
 
@@ -107,6 +117,20 @@ __all__ = ["ToolSpec", "TOOLS", "get_tool", "list_tools"]
 MAX_OUTPUT_BYTES = 64 * 1024  # 64 KiB cap on captured command/file output
 DEFAULT_MAX_BYTES = 65536
 BLOCKED_BINARIES = frozenset({"sudo", "su", "doas", "rm"})
+# Shells, script interpreters, destructive OS utilities and network binaries
+# must never be bypassed via Level-1 `launch_app` (use Level-3 `run_command`
+# with approval + token.network enforcement).
+_LAUNCH_EXTRA_BLOCKED = frozenset({
+    # Shells
+    "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+    "cmd", "powershell", "pwsh",
+    # Interpreters / arbitrary command wrappers
+    "python", "python2", "python3", "py", "perl", "ruby", "node", "deno",
+    "bun", "php", "lua", "wscript", "cscript", "mshta", "awk", "env", "xargs",
+    # Destructive Windows commands (parity with WINDOWS_BLOCKED_COMMANDS)
+    "format", "diskpart", "bcdedit", "del", "erase", "takeown",
+    "reg", "rmdir", "icacls", "shutdown", "schtasks",
+})
 _HASH_ALGORITHMS = ("sha256", "sha1", "md5")
 
 
@@ -148,8 +172,36 @@ NETWORK_GIT_SUBCOMMANDS = frozenset(
     {"clone", "fetch", "pull", "push", "ls-remote", "submodule", "archive"}
 )
 
+_GIT_OPTIONS_WITH_VALUE = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+    "--super-prefix", "--exec-path", "--config-env", "--list-cmds",
+})
+
 # Tools capable of network access at all (see ToolSpec.network).
 NETWORK_CAPABLE_TOOLS = frozenset({"run_command"})
+
+
+def _git_subcommand(argv: list) -> str | None:
+    """Return the first non-option subcommand word in a `git` argv."""
+    idx = 1
+    while idx < len(argv):
+        arg = str(argv[idx])
+        if arg == "--":
+            return str(argv[idx + 1]).lower() if idx + 1 < len(argv) else None
+        if arg in _GIT_OPTIONS_WITH_VALUE:
+            idx += 2
+            continue
+        if any(arg.startswith(opt + "=") for opt in _GIT_OPTIONS_WITH_VALUE if opt.startswith("--")):
+            idx += 1
+            continue
+        if len(arg) > 2 and arg[:2] in ("-C", "-c"):
+            idx += 1
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        return arg.lower()
+    return None
 
 
 def is_network_call(tool_name: str, args: dict | None) -> bool:
@@ -157,23 +209,20 @@ def is_network_call(tool_name: str, args: dict | None) -> bool:
 
     Today only ``run_command`` can: its argv is inspected (argv[0]
     basename against :data:`NETWORK_BINARIES`, `git` network
-    subcommands). Every other tool performs no network I/O. This is
-    an argv-based classification, not a sandbox: arbitrary code run
-    through ``run_command`` (e.g. ``python3 -c`` using urllib) can
-    still reach the network, which is why the tool stays Level 3 and
-    approval-gated regardless of the token flag — the flag is
-    defence-in-depth on top of approval, not a replacement for it.
+    subcommands past global flags). Every other tool performs no network I/O.
     """
     if tool_name != "run_command" or not isinstance(args, dict):
         return False
     argv = args.get("argv")
     if not isinstance(argv, list) or not argv or not argv[0]:
         return False
-    binary = Path(str(argv[0])).name
+    binary = _normalized_binary_stem(str(argv[0]))
     if binary in NETWORK_BINARIES:
         return True
-    if binary == "git" and len(argv) > 1 and argv[1] in NETWORK_GIT_SUBCOMMANDS:
-        return True
+    if binary == "git":
+        sub = _git_subcommand(argv)
+        if sub in NETWORK_GIT_SUBCOMMANDS:
+            return True
     return False
 
 
@@ -227,7 +276,17 @@ def _token_roots(ctx: dict) -> list[Path]:
 
 
 def _allowed_roots(ctx: dict) -> list[Path]:
-    return [_workdir(ctx), *_token_roots(ctx)]
+    token_roots = _token_roots(ctx)
+    if not token_roots:
+        return [_workdir(ctx)]
+    workdir = _workdir(ctx)
+    for root in token_roots:
+        try:
+            if workdir.is_relative_to(root.expanduser().resolve()):
+                return [workdir, *token_roots]
+        except (OSError, RuntimeError):
+            continue
+    return token_roots
 
 
 def _resolve(ctx: dict, user_path: str) -> Path:
@@ -235,10 +294,29 @@ def _resolve(ctx: dict, user_path: str) -> Path:
 
     The dispatched adapter returns a Linux ``Path`` on POSIX and a
     ``PureWindowsPath`` on Windows; wrapping in ``Path(...)`` yields a
-    concrete, filesystem-capable path on the host platform.
+    concrete, filesystem-capable path on the host platform. When a token
+    provides explicit scope roots, an out-of-scope ``ctx['workdir']`` is
+    never admitted as a base root.
     """
-    resolved = _os_adapter().safe_resolve(_workdir(ctx), user_path,
-                                          allowed_roots=_allowed_roots(ctx))
+    token_roots = _token_roots(ctx)
+    base = _workdir(ctx)
+    if token_roots:
+        resolved_roots: list[Path] = []
+        for root in token_roots:
+            try:
+                resolved_roots.append(root.expanduser().resolve())
+            except (OSError, RuntimeError):
+                continue
+        if not any(base.is_relative_to(r) for r in resolved_roots):
+            base = (
+                resolved_roots[0]
+                if resolved_roots
+                else token_roots[0].expanduser().resolve()
+            )
+        allowed = resolved_roots or token_roots
+    else:
+        allowed = [base]
+    resolved = _os_adapter().safe_resolve(base, user_path, allowed_roots=allowed)
     return Path(str(resolved))
 
 
@@ -267,7 +345,8 @@ def _run_git(path: Path, argv: list[str], timeout: int = 15):
             raise FileNotFoundError("git binary not found")
         return subprocess.run(
             [git, *argv], cwd=str(path), capture_output=True,
-            text=True, timeout=timeout, shell=False,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, shell=False,
         )
     return _os_adapter().run_git(path, argv, timeout=timeout)
 
@@ -297,7 +376,7 @@ def _run_powershell(argv: list[str], timeout: int, cwd: Path | None):
     def _runner(full_argv, timeout: int = 30):
         return subprocess.run(
             full_argv, cwd=str(cwd), capture_output=True, text=True,
-            timeout=timeout, shell=False,
+            encoding="utf-8", errors="replace", timeout=timeout, shell=False,
         )
 
     return adapter.run_powershell(argv, timeout=timeout, runner=_runner)
@@ -438,11 +517,11 @@ def _list_dir_entries(path: Path, recursive: bool) -> list[dict]:
             dirs.sort()
             for name in sorted(files):
                 full = Path(root) / name
-                entries.append({"name": str(full.relative_to(path)), "path": str(full),
+                entries.append({"name": full.relative_to(path).as_posix(), "path": str(full),
                                 "is_dir": False, "size": full.stat().st_size})
             for name in sorted(dirs):
                 full = Path(root) / name
-                entries.append({"name": str(full.relative_to(path)), "path": str(full),
+                entries.append({"name": full.relative_to(path).as_posix(), "path": str(full),
                                 "is_dir": True, "size": None})
     else:
         for entry in sorted(path.iterdir(), key=lambda e: e.name):
@@ -719,6 +798,11 @@ def _exec_process_info(args, ctx):
 
 
 def _read_process(pid: int) -> dict:
+    if _is_windows():
+        info = _os_adapter().process_info(pid)
+        if info is None:
+            raise FileNotFoundError(f"no such process: {pid}")
+        return info
     proc = Path(f"/proc/{pid}")
     if not proc.is_dir():
         raise FileNotFoundError(f"no such process: {pid}")
@@ -747,12 +831,14 @@ def _verify_process_info(args, result, ctx):
     if failed:
         return failed
     pid = args["pid"]
-    if not Path(f"/proc/{pid}").is_dir():
+    try:
+        fresh = _read_process(pid)
+    except FileNotFoundError:
         return False, f"process {pid} no longer exists"
-    fresh = _read_process(pid)
     if fresh["name"] != result["data"].get("name"):
         return False, f"process {pid} name changed: {fresh['name']!r}"
-    return True, f"process {pid} ({fresh['name']}) confirmed in /proc"
+    where = "tasklist" if _is_windows() else "/proc"
+    return True, f"process {pid} ({fresh['name']}) confirmed in {where}"
 
 
 # ---------------------------------------------------------------------------
@@ -1151,10 +1237,17 @@ def _exec_launch_app(args, ctx):
     app = args["app"]
     if not app:
         return _fail("app must not be empty")
-    if Path(app).name in BLOCKED_BINARIES:
+    stem = _normalized_binary_stem(app)
+    if (
+        Path(app).name in BLOCKED_BINARIES
+        or stem in BLOCKED_BINARIES
+        or stem in _LAUNCH_EXTRA_BLOCKED
+        or stem in NETWORK_BINARIES
+        or stem == "git"
+    ):
         return _fail(f"launching {Path(app).name!r} is blocked")
     extra = args.get("args", [])
-    if "/" in app or os.sep in app:
+    if "/" in app or "\\" in app or os.sep in app:
         app_path = Path(app)
         if not app_path.is_file() or not os.access(app_path, os.X_OK):
             return _fail(f"app not found or not executable: {app!r}")
@@ -1177,12 +1270,21 @@ def _verify_launch_app(args, result, ctx):
     if failed:
         return failed
     pid = result["data"].get("pid")
-    if not pid or not Path(f"/proc/{pid}").is_dir():
+    if not pid:
         return False, f"launched process {pid} is not running"
-    info = _read_process(pid)
+    try:
+        info = _read_process(pid)
+    except FileNotFoundError:
+        return False, f"launched process {pid} is not running"
     app = args["app"]
-    if Path(app).name in (info["name"],) or app in info["cmdline"] \
-            or Path(app).name in info["cmdline"]:
+    app_stem = _normalized_binary_stem(app)
+    info_stem = _normalized_binary_stem(info.get("name", ""))
+    if (
+        Path(app).name in (info["name"],)
+        or (app_stem and app_stem == info_stem)
+        or app in info["cmdline"]
+        or Path(app).name in info["cmdline"]
+    ):
         return True, f"launched process running: pid {pid} ({info['name']})"
     return False, f"pid {pid} is running but does not match app {app!r}: {info['cmdline']!r}"
 
@@ -1204,7 +1306,8 @@ def _exec_write_file(args, ctx):
     if args.get("create_parents", False):
         path.parent.mkdir(parents=True, exist_ok=True)
     content = args["content"]
-    path.write_text(content, encoding="utf-8")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
     return _ok({"path": str(path), "size": len(content.encode("utf-8")),
                 "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 "snapshot": str(snapshot) if snapshot else None,
@@ -1237,7 +1340,8 @@ def _exec_create_file(args, ctx):
     if not path.parent.is_dir():
         return _fail(f"parent directory does not exist: {path.parent}")
     content = args.get("content", "")
-    path.write_text(content, encoding="utf-8")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
     return _ok({"path": str(path), "size": len(content.encode("utf-8")),
                 "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()})
 
@@ -1266,7 +1370,7 @@ def _exec_append_file(args, ctx):
     if not path.parent.is_dir():
         return _fail(f"parent directory does not exist: {path.parent}")
     content = args["content"]
-    with open(path, "a", encoding="utf-8") as fh:
+    with open(path, "a", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
     return _ok({"path": str(path), "size": path.stat().st_size,
                 "sha256": _hash_file(path)})
@@ -1280,7 +1384,9 @@ def _verify_append_file(args, result, ctx):
     path = _resolve(ctx, args["path"])
     if not path.is_file():
         return False, f"file no longer exists: {path}"
-    if not path.read_text(encoding="utf-8", errors="replace").endswith(args["content"]):
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+        content = fh.read()
+    if not content.endswith(args["content"]):
         return False, "file does not end with the appended content"
     if _hash_file(path) != result["data"].get("sha256"):
         return False, "file hash changed after append"

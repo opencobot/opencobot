@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -160,7 +161,11 @@ def _load_auth_token(state_dir: Path) -> str:
     try:
         fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        return auth_path.read_text(encoding="utf-8").strip()
+        existing = auth_path.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+        # Empty pre-existing file must never yield an empty-string bearer token.
+        fd = os.open(auth_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, token.encode("utf-8"))
     finally:
@@ -264,6 +269,57 @@ def daemon_reachable(state_dir, timeout=1.0) -> bool:
     return True
 
 
+_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SENSITIVITY_RANK = {"public": 0, "personal": 1, "secret": 2}
+_MAX_RAM_CHAT_TURNS = 10
+
+
+def _clean_chat_id(raw: Any) -> str | None:
+    """Validate optional client-supplied conversation id (metadata only)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("chat_id must be a string")
+    value = raw.strip()
+    if not value:
+        return None
+    if not _CHAT_ID_RE.match(value):
+        raise ValueError(
+            "chat_id must be 1-64 alphanumeric, '-' or '_' characters")
+    return value
+
+
+def _visible_chat_history(turns: list[dict], sensitivity: str) -> list[dict]:
+    """Return prior RAM-only turns allowed under the current sensitivity level."""
+    cur_rank = _SENSITIVITY_RANK.get(sensitivity, 2)
+    return [
+        dict(t)
+        for t in turns[-6:]
+        if isinstance(t, dict)
+        and _SENSITIVITY_RANK.get(str(t.get("sensitivity") or "secret"), 2)
+        <= cur_rank
+    ]
+
+
+def _summarize_chat_reply(outputs: object, summary: dict) -> str:
+    """Build concise volatile assistant text for follow-up context in RAM."""
+    if isinstance(outputs, list):
+        texts = [
+            str(o.get("text") or "").strip()
+            for o in outputs
+            if isinstance(o, dict) and str(o.get("text") or "").strip()
+        ]
+        if texts:
+            return "\n\n".join(texts)
+    integrated = summary.get("integrated") if isinstance(summary, dict) else None
+    if isinstance(integrated, list) and integrated:
+        return "Integrated files: " + ", ".join(str(p) for p in integrated)
+    err = summary.get("error") if isinstance(summary, dict) else None
+    if err:
+        return f"Run ended with status: {err}"
+    return ""
+
+
 class Daemon:
     """Unix-socket server fronting Runtime + Gateway + PolicyClient."""
 
@@ -281,6 +337,8 @@ class Daemon:
         # via Orchestrator._record_run); the public view in
         # _public_run() strips the orchestrator object + stop event.
         self._runs: dict[str, dict] = {}
+        # Volatile per-conversation turn history in daemon RAM only (R-026).
+        self._chat_history: dict[str, list[dict]] = {}
         self._runs_lock = threading.Lock()
         # R-031: the operator's grant, fixed at startup — default is
         # the working directory only. Client tokens scoped outside
@@ -300,6 +358,7 @@ class Daemon:
         self.pipe_path = DAEMON_PIPE_PATH
         self.auth_token = _load_auth_token(self.state_dir)
         self.registry = dict(registry) if registry is not None else _load_registry()
+        self._custom_gateway = gateway is not None
         self.gateway = gateway if gateway is not None else Gateway(state_dir=self.state_dir)
         self._policy_client_obj: Any = None
         self._policy_client_tried = False
@@ -392,6 +451,22 @@ class Daemon:
                 for root in (Path(r) for r in self.allowed_roots)
             ):
                 return folder
+        workdir = (
+            token.get("workdir")
+            if isinstance(token, dict)
+            else getattr(token, "workdir", None)
+        )
+        if isinstance(workdir, (str, Path)) and str(workdir):
+            wstr = str(workdir)
+            try:
+                resolved_wd = Path(workdir).expanduser().resolve()
+            except (OSError, RuntimeError):
+                return wstr
+            if not any(
+                resolved_wd == Path(root) or resolved_wd.is_relative_to(root)
+                for root in (Path(r) for r in self.allowed_roots)
+            ):
+                return wstr
         return None
 
     # -- read-only mode (Phase 2) ----------------------------------------
@@ -474,11 +549,78 @@ class Daemon:
             "status": entry["status"],
             "started_at": entry["started_at"],
         }
+        if entry.get("chat_id"):
+            view["chat_id"] = entry["chat_id"]
+        if entry.get("status") == "running":
+            phase = str(getattr(entry.get("orchestrator"), "current_phase", "") or "")
+            if phase:
+                view["phase"] = phase
         if "summary" in entry:
             view["summary"] = entry["summary"]
+        if "outputs" in entry:
+            view["outputs"] = list(entry["outputs"])
         if "error" in entry:
             view["error"] = entry["error"]
         return view
+
+    def _record_chat_turn_locked(
+        self, chat_id: Any, task: str, sensitivity: str,
+        outputs: object, summary: dict,
+    ) -> None:
+        """Append one volatile turn to ``self._chat_history`` under ``_runs_lock``."""
+        if not (isinstance(chat_id, str) and chat_id):
+            return
+        reply_text = _summarize_chat_reply(outputs, summary)
+        if not reply_text:
+            return
+        turns = self._chat_history.setdefault(chat_id, [])
+        turns.append({
+            "user": task,
+            "assistant": reply_text,
+            "sensitivity": sensitivity,
+        })
+        if len(turns) > _MAX_RAM_CHAT_TURNS:
+            del turns[:-_MAX_RAM_CHAT_TURNS]
+
+    def _validate_orchestrator_request(
+        self, request: dict,
+    ) -> tuple[dict | None, dict | None]:
+        """Validate common fields for orchestrator_run / orchestrator_run_async.
+
+        Returns ``(validated, None)`` or ``(None, error_response)``.
+        """
+        task = request.get("task")
+        if not isinstance(task, str) or not task.strip():
+            return None, {"ok": False, "error": "orchestrator_run needs task: <string>"}
+        sensitivity = request.get("sensitivity") or "public"
+        if sensitivity not in ("public", "personal", "secret"):
+            return None, {"ok": False, "error": "sensitivity must be public/personal/secret"}
+        mode = request.get("mode") or "ask"
+        if mode not in ("look", "ask", "every"):
+            return None, {"ok": False, "error": "mode must be look/ask/every"}
+        try:
+            chat_id = _clean_chat_id(request.get("chat_id"))
+        except ValueError as exc:
+            return None, {"ok": False, "error": str(exc)}
+        outside = self._token_within_allowed_roots(request.get("token"))
+        if outside is not None:
+            return None, {
+                "ok": False,
+                "error": "token scope outside daemon allowed roots: "
+                         f"{outside} (restart the daemon with "
+                         "--allowed-root to grant it)",
+            }
+        restricted = self._restricted_error()
+        if restricted is not None:
+            return None, {"ok": False, "error": restricted}
+        if not self._policyd_reachable():
+            return None, {"ok": False, "error": "policyd unavailable"}
+        return {
+            "task": task,
+            "sensitivity": sensitivity,
+            "mode": mode,
+            "chat_id": chat_id,
+        }, None
 
     def _run_async_worker(self, entry: dict, orchestrator: Any, task: str,
                           sensitivity: str, mode: str, run_id: str) -> None:
@@ -490,6 +632,12 @@ class Daemon:
         summary is also in Memory via ``Orchestrator._record_run``.
         """
         stop_event = entry["stop"]
+        chat_id = entry.get("chat_id")
+        history: list[dict] = []
+        if isinstance(chat_id, str) and chat_id:
+            with self._runs_lock:
+                history = _visible_chat_history(
+                    self._chat_history.get(chat_id, []), sensitivity)
 
         def should_stop() -> bool:
             return (stop_event.is_set() or self._policyd_killed()
@@ -498,7 +646,7 @@ class Daemon:
         try:
             summary = orchestrator.run(
                 task, sensitivity, mode=mode, run_id=run_id,
-                should_stop=should_stop)
+                should_stop=should_stop, chat_id=chat_id, history=history)
         except Exception as exc:
             with self._runs_lock:
                 entry["status"] = "failed"
@@ -506,6 +654,11 @@ class Daemon:
             return
         with self._runs_lock:
             entry["summary"] = summary
+            outputs = getattr(orchestrator, "last_outputs", None)
+            if isinstance(outputs, list) and outputs:
+                entry["outputs"] = list(outputs)
+            self._record_chat_turn_locked(
+                chat_id, task, sensitivity, outputs, summary)
             if summary.get("stopped"):
                 entry["status"] = "stopped"
             elif summary.get("ok"):
@@ -543,8 +696,30 @@ class Daemon:
         architect = request.get("architect")
         if architect is not None and not isinstance(architect, str):
             raise ValueError("architect must be a provider name")
+        policy_client = self._policy_client()
+        token = request.get("token")
+        # IDE API clients (docs/IDE_API.md, VS Code extension) pass a shorthand
+        # token carrying only {"folders": [...]}. Exchange it with policyd for a
+        # real short-lived, network=False CapabilityToken so real runs never crash
+        # in CapabilityToken.from_dict() while preserving Invariant 3.
+        if (
+            isinstance(token, dict)
+            and not token.get("token_id")
+            and policy_client is not None
+            and callable(getattr(policy_client, "issue_token", None))
+        ):
+            folders = _token_scope_folders(token)
+            tools = list(token.get("tools")) if isinstance(token.get("tools"), list) and token.get("tools") else list(self.registry)
+            try:
+                token = policy_client.issue_token(
+                    folders, tools, duration_seconds=600, network=False
+                ).to_dict()
+            except Exception as exc:
+                raise ValueError(f"could not mint capability token: {exc}") from exc
+        if not self._custom_gateway and hasattr(self.gateway, "reload_configs"):
+            self.gateway.reload_configs()
         runtime = Runtime(
-            self.state_dir, self._policy_client(), self.registry,
+            self.state_dir, policy_client, self.registry,
             gateway=self.gateway,
         )
         orchestrator = Orchestrator(
@@ -553,7 +728,7 @@ class Daemon:
             memory=Memory(self.state_dir),
             state_dir=self.state_dir,
             workspace=request.get("workspace"),
-            token=request.get("token"),
+            token=token,
             architect=architect,
             workers=workers,
             project=request.get("project"),
@@ -663,72 +838,53 @@ class Daemon:
                 "available": self.gateway.ping(config),
             }
         if op == "orchestrator_run":
-            task = request.get("task")
-            if not isinstance(task, str) or not task.strip():
-                return {"ok": False, "error": "orchestrator_run needs task: <string>"}
-            sensitivity = request.get("sensitivity") or "public"
-            if sensitivity not in ("public", "personal", "secret"):
-                return {"ok": False,
-                        "error": "sensitivity must be public/personal/secret"}
-            mode = request.get("mode") or "ask"
-            if mode not in ("look", "ask", "every"):
-                return {"ok": False,
-                        "error": "mode must be look/ask/every"}
-            # R-031: same operator-grant check as run_tool — the
-            # orchestrator runs tools with this token too.
-            outside = self._token_within_allowed_roots(request.get("token"))
-            if outside is not None:
-                return {"ok": False,
-                        "error": "token scope outside daemon allowed roots: "
-                                 f"{outside} (restart the daemon with "
-                                 "--allowed-root to grant it)"}
-            # ADR-017 rule 3: no new run while killed or read-only.
-            restricted = self._restricted_error()
-            if restricted is not None:
-                return {"ok": False, "error": restricted}
-            if not self._policyd_reachable():
-                return {"ok": False, "error": "policyd unavailable"}
+            parsed, err = self._validate_orchestrator_request(request)
+            if err is not None:
+                return err
+            assert parsed is not None
+            task = parsed["task"]
+            sensitivity = parsed["sensitivity"]
+            mode = parsed["mode"]
+            chat_id = parsed["chat_id"]
             try:
                 orchestrator = self._orchestrator(request)
             except (ValueError, TypeError) as exc:
                 return {"ok": False, "error": str(exc)}
+            history: list[dict] = []
+            if chat_id:
+                with self._runs_lock:
+                    history = _visible_chat_history(
+                        self._chat_history.get(chat_id, []), sensitivity)
             # Synchronous: each connection runs in its own thread, so a
             # long model run blocks only this connection. The returned
             # summary's own "ok" is the run outcome; the outer "ok"
             # says the op executed. The run also stops cooperatively
             # if the kill switch or read-only is set mid-run.
-            return {"ok": True,
-                    "run": orchestrator.run(
-                        task, sensitivity, mode=mode,
-                        should_stop=lambda: (
-                            self._policyd_killed()
-                            or self.is_readonly()))}
+            summary = orchestrator.run(
+                task, sensitivity, mode=mode,
+                should_stop=lambda: (
+                    self._policyd_killed()
+                    or self.is_readonly()),
+                chat_id=chat_id, history=history)
+            if chat_id:
+                with self._runs_lock:
+                    self._record_chat_turn_locked(
+                        chat_id, task, sensitivity,
+                        getattr(orchestrator, "last_outputs", None),
+                        summary)
+            return {"ok": True, "run": summary}
         if op == "orchestrator_run_async":
             # Same validation as orchestrator_run, plus the kill /
             # read-only refusal; returns a run_id immediately and
             # runs the task on a worker thread (ADR-017).
-            task = request.get("task")
-            if not isinstance(task, str) or not task.strip():
-                return {"ok": False, "error": "orchestrator_run needs task: <string>"}
-            sensitivity = request.get("sensitivity") or "public"
-            if sensitivity not in ("public", "personal", "secret"):
-                return {"ok": False,
-                        "error": "sensitivity must be public/personal/secret"}
-            mode = request.get("mode") or "ask"
-            if mode not in ("look", "ask", "every"):
-                return {"ok": False,
-                        "error": "mode must be look/ask/every"}
-            outside = self._token_within_allowed_roots(request.get("token"))
-            if outside is not None:
-                return {"ok": False,
-                        "error": "token scope outside daemon allowed roots: "
-                                 f"{outside} (restart the daemon with "
-                                 "--allowed-root to grant it)"}
-            restricted = self._restricted_error()
-            if restricted is not None:
-                return {"ok": False, "error": restricted}
-            if not self._policyd_reachable():
-                return {"ok": False, "error": "policyd unavailable"}
+            parsed, err = self._validate_orchestrator_request(request)
+            if err is not None:
+                return err
+            assert parsed is not None
+            task = parsed["task"]
+            sensitivity = parsed["sensitivity"]
+            mode = parsed["mode"]
+            chat_id = parsed["chat_id"]
             run_id = uuid.uuid4().hex[:12]
             async_request = dict(request)
             async_request["run_id"] = run_id
@@ -745,6 +901,8 @@ class Daemon:
                 "orchestrator": orchestrator,
                 "stop": threading.Event(),
             }
+            if chat_id:
+                entry["chat_id"] = chat_id
             with self._runs_lock:
                 self._runs[run_id] = entry
             thread = threading.Thread(
@@ -832,7 +990,12 @@ class Daemon:
             except (ValueError, TypeError) as exc:
                 return {"ok": False, "error": str(exc)}
             return {"ok": True,
-                    "retry": orchestrator.retry_queued(run_id, sensitivity)}
+                    "retry": orchestrator.retry_queued(
+                        run_id, sensitivity,
+                        should_stop=lambda: (
+                            self._policyd_killed() or self.is_readonly()
+                        ),
+                    )}
         return {"ok": False, "error": f"unknown op: {op}"}
 
     # -- serving ----------------------------------------------------------

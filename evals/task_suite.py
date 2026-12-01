@@ -119,8 +119,8 @@ def run_suite(workdir: Path | None = None) -> list[dict]:
               and len(trash) > 0)
 
         # 7. Blocked shell: run_command (L3) without approval must fail.
-        r = _run(runtime, token, "run_command",
-                 {"argv": ["python3", "-c", "print(42)"]})
+        cmd = [sys.executable, "-c", "print(42)"]
+        r = _run(runtime, token, "run_command", {"argv": cmd})
         check("blocked_run_command_without_approval",
               (not r["ok"]) and r["decision"].get("needs_approval") is True)
 
@@ -129,9 +129,8 @@ def run_suite(workdir: Path | None = None) -> list[dict]:
         # and no content tool has run since. This run's own success
         # re-taints the token — the suite ends here.)
         engine.approve(token.token_id, "run_command", 3,
-                 {"argv": ["python3", "-c", "print(42)"]}, duration_seconds=600)
-        r = _run(runtime, token, "run_command",
-                 {"argv": ["python3", "-c", "print(42)"]})
+                 {"argv": cmd}, duration_seconds=600)
+        r = _run(runtime, token, "run_command", {"argv": cmd})
         check("approved_run_command",
               r["ok"] and "42" in str(r["result"].get("data", {})))
     finally:

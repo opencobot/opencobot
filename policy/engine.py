@@ -26,6 +26,8 @@ import hashlib
 import json
 import os
 import secrets
+import tempfile
+import threading
 import time
 import warnings
 from dataclasses import dataclass
@@ -111,17 +113,51 @@ def _default_state_dir() -> Path:
     return Path(os.environ.get("OPENCOBOT_STATE") or "~/.opencobot").expanduser()
 
 
+_STATE_LOCKS_GUARD = threading.Lock()
+_STATE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _state_lock(state_dir: Path) -> threading.RLock:
+    key = os.path.realpath(str(state_dir))
+    with _STATE_LOCKS_GUARD:
+        lock = _STATE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STATE_LOCKS[key] = lock
+        return lock
+
+
 def _write_json_0600(path: Path, data: object) -> None:
     """Atomically replace ``path`` with ``data`` as JSON, mode 0600."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, sort_keys=True)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    fh_owned = False
+    try:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                fh_owned = True
+                json.dump(data, f, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o600)
+        except BaseException:
+            if not fh_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _read_json(path: Path, default: object) -> object:
@@ -144,6 +180,7 @@ class PolicyEngine:
         # R-006: tighten the state dir (0700) and private files (0600)
         # on startup; raises PermissionError if it cannot be done.
         enforce_state_permissions(self.state_dir)
+        self._lock = _state_lock(self.state_dir)
         self._killed = False
         self.audit = AuditLog(self.state_dir / "audit.jsonl")
 
@@ -186,11 +223,12 @@ class PolicyEngine:
         Returns the new effective persisted value.
         """
         enabled = bool(enabled)
-        _write_json_0600(self._readonly_path, {"readonly": enabled})
-        self.audit.append(
-            {"type": "readonly_changed", "readonly": enabled}
-        )
-        return enabled
+        with self._lock:
+            _write_json_0600(self._readonly_path, {"readonly": enabled})
+            self.audit.append(
+                {"type": "readonly_changed", "readonly": enabled}
+            )
+            return enabled
 
     def is_readonly(self) -> bool:
         """Effective read-only state: env var override wins, else the
@@ -246,24 +284,25 @@ class PolicyEngine:
         wildcard. Only the argument *hash* is stored, never raw args.
         Returns the approval id.
         """
-        approvals = _read_json(self._approvals_path, [])
-        if not isinstance(approvals, list):
-            approvals = []
-        approval_id = secrets.token_hex(16)
-        now = time.time()
-        approvals.append(
-            {
-                "id": approval_id,
-                "token_id": token_id,
-                "tool_name": tool_name,
-                "level": level,
-                "arg_hash": argument_hash(args),
-                "issued_at": now,
-                "expires_at": now + duration_seconds,
-            }
-        )
-        _write_json_0600(self._approvals_path, approvals)
-        return approval_id
+        with self._lock:
+            approvals = _read_json(self._approvals_path, [])
+            if not isinstance(approvals, list):
+                approvals = []
+            approval_id = secrets.token_hex(16)
+            now = time.time()
+            approvals.append(
+                {
+                    "id": approval_id,
+                    "token_id": token_id,
+                    "tool_name": tool_name,
+                    "level": level,
+                    "arg_hash": argument_hash(args),
+                    "issued_at": now,
+                    "expires_at": now + duration_seconds,
+                }
+            )
+            _write_json_0600(self._approvals_path, approvals)
+            return approval_id
 
     def approve_with_hash(
         self,
@@ -294,35 +333,37 @@ class PolicyEngine:
         Returns the approval id.
         """
         _validate_arg_hash(arg_hash)
-        approvals = _read_json(self._approvals_path, [])
-        if not isinstance(approvals, list):
-            approvals = []
-        approval_id = secrets.token_hex(16)
-        now = time.time()
-        approvals.append(
-            {
-                "id": approval_id,
-                "token_id": token_id,
-                "tool_name": tool_name,
-                "level": level,
-                "arg_hash": arg_hash,
-                "issued_at": now,
-                "expires_at": now + duration_seconds,
-            }
-        )
-        _write_json_0600(self._approvals_path, approvals)
-        return approval_id
+        with self._lock:
+            approvals = _read_json(self._approvals_path, [])
+            if not isinstance(approvals, list):
+                approvals = []
+            approval_id = secrets.token_hex(16)
+            now = time.time()
+            approvals.append(
+                {
+                    "id": approval_id,
+                    "token_id": token_id,
+                    "tool_name": tool_name,
+                    "level": level,
+                    "arg_hash": arg_hash,
+                    "issued_at": now,
+                    "expires_at": now + duration_seconds,
+                }
+            )
+            _write_json_0600(self._approvals_path, approvals)
+            return approval_id
 
     def revoke_approval(self, approval_id: str) -> bool:
         """Remove an approval by id; True when one was removed."""
-        approvals = _read_json(self._approvals_path, [])
-        if not isinstance(approvals, list):
-            return False
-        kept = [a for a in approvals if a.get("id") != approval_id]
-        if len(kept) == len(approvals):
-            return False
-        _write_json_0600(self._approvals_path, kept)
-        return True
+        with self._lock:
+            approvals = _read_json(self._approvals_path, [])
+            if not isinstance(approvals, list):
+                return False
+            kept = [a for a in approvals if a.get("id") != approval_id]
+            if len(kept) == len(approvals):
+                return False
+            _write_json_0600(self._approvals_path, kept)
+            return True
 
     def has_approval(
         self,
@@ -355,19 +396,21 @@ class PolicyEngine:
     # -- taint ---------------------------------------------------------
     def mark_tainted(self, token_id: str) -> None:
         """Tag a token's context as tainted (untrusted data seen)."""
-        taint = _read_json(self._taint_path, {})
-        if not isinstance(taint, dict):
-            taint = {}
-        taint[token_id] = {"tainted_at": time.time()}
-        _write_json_0600(self._taint_path, taint)
+        with self._lock:
+            taint = _read_json(self._taint_path, {})
+            if not isinstance(taint, dict):
+                taint = {}
+            taint[token_id] = {"tainted_at": time.time()}
+            _write_json_0600(self._taint_path, taint)
 
     def clear_taint(self, token_id: str) -> None:
         """Clear the taint flag for a token."""
-        taint = _read_json(self._taint_path, {})
-        if not isinstance(taint, dict) or token_id not in taint:
-            return
-        del taint[token_id]
-        _write_json_0600(self._taint_path, taint)
+        with self._lock:
+            taint = _read_json(self._taint_path, {})
+            if not isinstance(taint, dict) or token_id not in taint:
+                return
+            del taint[token_id]
+            _write_json_0600(self._taint_path, taint)
 
     def is_tainted(self, token_id: str) -> bool:
         """True when the token is currently flagged tainted."""
@@ -377,11 +420,12 @@ class PolicyEngine:
     # -- kill switch ---------------------------------------------------
     def set_kill(self, killed: bool) -> None:
         """Engage (True) or release (False) the kill switch."""
-        self._killed = bool(killed)
-        if killed:
-            self._killswitch_path.write_text("killed\n", encoding="utf-8")
-        else:
-            self._killswitch_path.unlink(missing_ok=True)
+        with self._lock:
+            self._killed = bool(killed)
+            if killed:
+                self._killswitch_path.write_text("killed\n", encoding="utf-8")
+            else:
+                self._killswitch_path.unlink(missing_ok=True)
 
     def is_killed(self) -> bool:
         """True when the kill switch is engaged (file or in-memory flag)."""
@@ -519,20 +563,21 @@ class PolicyEngine:
             except KeyError:
                 raise ValueError(f"unknown tool: {tool_name}") from None
         disabled = bool(disabled)
-        current = set(self._read_disabled_tools())
-        if disabled:
-            current.add(tool_name)
-        else:
-            current.discard(tool_name)
-        _write_json_0600(self._disabled_tools_path, sorted(current))
-        self.audit.append(
-            {
-                "type": "settings_changed",
-                "action": "tool_disabled" if disabled else "tool_enabled",
-                "tool": tool_name,
-            }
-        )
-        return {"tool": tool_name, "disabled": disabled}
+        with self._lock:
+            current = set(self._read_disabled_tools())
+            if disabled:
+                current.add(tool_name)
+            else:
+                current.discard(tool_name)
+            _write_json_0600(self._disabled_tools_path, sorted(current))
+            self.audit.append(
+                {
+                    "type": "settings_changed",
+                    "action": "tool_disabled" if disabled else "tool_enabled",
+                    "tool": tool_name,
+                }
+            )
+            return {"tool": tool_name, "disabled": disabled}
 
     def is_tool_disabled(self, tool_name: str) -> bool:
         """True when ``tool_name`` is in the disabled set.
@@ -597,28 +642,29 @@ class PolicyEngine:
         if candidate is None or not candidate.is_dir():
             raise ValueError("path must exist and be a directory")
         resolved = str(candidate.resolve())
-        workspaces = self._read_workspaces()
-        existing = next(
-            (w for w in workspaces if w.get("path") == resolved), None
-        )
-        action = (
-            "workspace_access_changed" if existing is not None
-            else "workspace_added"
-        )
-        if existing is not None:
-            existing["access"] = access
-        else:
-            workspaces.append({"path": resolved, "access": access})
-        _write_json_0600(self._workspaces_path, workspaces)
-        self.audit.append(
-            {
-                "type": "settings_changed",
-                "action": action,
-                "path": resolved,
-                "access": access,
-            }
-        )
-        return {"path": resolved, "access": access}
+        with self._lock:
+            workspaces = self._read_workspaces()
+            existing = next(
+                (w for w in workspaces if w.get("path") == resolved), None
+            )
+            action = (
+                "workspace_access_changed" if existing is not None
+                else "workspace_added"
+            )
+            if existing is not None:
+                existing["access"] = access
+            else:
+                workspaces.append({"path": resolved, "access": access})
+            _write_json_0600(self._workspaces_path, workspaces)
+            self.audit.append(
+                {
+                    "type": "settings_changed",
+                    "action": action,
+                    "path": resolved,
+                    "access": access,
+                }
+            )
+            return {"path": resolved, "access": access}
 
     def remove_workspace(self, path: str) -> bool:
         """Remove a workspace root by resolved path.
@@ -631,19 +677,20 @@ class PolicyEngine:
             resolved = str(Path(path).resolve())
         except (OSError, RuntimeError, TypeError):
             return False
-        workspaces = self._read_workspaces()
-        kept = [w for w in workspaces if w.get("path") != resolved]
-        if len(kept) == len(workspaces):
-            return False
-        _write_json_0600(self._workspaces_path, kept)
-        self.audit.append(
-            {
-                "type": "settings_changed",
-                "action": "workspace_removed",
-                "path": resolved,
-            }
-        )
-        return True
+        with self._lock:
+            workspaces = self._read_workspaces()
+            kept = [w for w in workspaces if w.get("path") != resolved]
+            if len(kept) == len(workspaces):
+                return False
+            _write_json_0600(self._workspaces_path, kept)
+            self.audit.append(
+                {
+                    "type": "settings_changed",
+                    "action": "workspace_removed",
+                    "path": resolved,
+                }
+            )
+            return True
 
     def is_readonly_root(self, path: str) -> bool:
         """True when ``path`` sits under a read-only workspace root.
@@ -700,18 +747,19 @@ class PolicyEngine:
             raise ValueError('default_mode must be "look", "ask" or "every"')
         if key == "ask_before_online" and not isinstance(value, bool):
             raise ValueError("ask_before_online must be a bool")
-        settings = self.get_ui_settings()
-        settings[key] = value
-        _write_json_0600(self._ui_settings_path, settings)
-        self.audit.append(
-            {
-                "type": "settings_changed",
-                "action": "ui_setting_changed",
-                "key": key,
-                "value": value,
-            }
-        )
-        return settings
+        with self._lock:
+            settings = self.get_ui_settings()
+            settings[key] = value
+            _write_json_0600(self._ui_settings_path, settings)
+            self.audit.append(
+                {
+                    "type": "settings_changed",
+                    "action": "ui_setting_changed",
+                    "key": key,
+                    "value": value,
+                }
+            )
+            return settings
 
     # -- the check -----------------------------------------------------
     def _readonly_workspace_arg(

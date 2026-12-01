@@ -360,3 +360,176 @@ def test_run_records_without_output_text(env):
     stored = Memory(env["state_dir"]).get(f"orchestrator:run:{run['run_id']}")
     assert stored is not None
     assert "SECRET-OUTPUT-DO-NOT-STORE" not in json.dumps(stored)
+
+
+def test_daemon_reloads_gateway_json_and_dispatch_uses_configured_worker(
+        env, tmp_path, monkeypatch):
+    from core.orchestrator import Orchestrator
+
+    cfg_path = tmp_path / "gateway.json"
+    cfg_path.write_text(json.dumps({"providers": []}), encoding="utf-8")
+    monkeypatch.setenv("OPENCOBOT_GATEWAY_CONFIG", str(cfg_path))
+    daemon = Daemon(state_dir=env["state_dir"], allowed_roots=[env["ws"]])
+    assert "opencode-added" not in {c.name for c in daemon.gateway.configs}
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cfg_path.write_text(json.dumps({
+        "providers": [{
+            "name": "opencode-added",
+            "kind": "cli",
+            "cli_binary": "opencode",
+            "cli_binary_dirs": [str(bin_dir)],
+            "cli_argv_template": ["run"],
+            "cli_prompt_via": "stdin",
+            "egress": "local-only",
+        }],
+        "orchestrator": {
+            "architect": "opencode-added",
+            "workers": ["opencode-added"],
+        },
+    }), encoding="utf-8")
+    orch = daemon._orchestrator({"workspace": str(env["ws"])})
+    assert "opencode-added" in {c.name for c in daemon.gateway.configs}
+    assert orch.architect == "opencode-added"
+    assert orch.workers == ["opencode-added"]
+
+    seen_exec = []
+
+    class _GW:
+        configs = _configs("arch", "w-picked")
+
+        def __init__(self):
+            self._roles = {}
+
+        def set_role_provider(self, role, name):
+            self._roles[role] = name
+
+        def role_provider(self, role):
+            return self._roles.get(role)
+
+        def complete(self, role, prompt, sensitivity, **kwargs):
+            seen_exec.append((role, self._roles.get(role)))
+            return _ok("done", self._roles.get(role))
+
+    o2 = Orchestrator(_GW(), workspace=env["ws"],
+                      config={"architect": "arch", "workers": ["w-picked"]})
+    sub = {"title": "fallback", "goal": "do", "context": "",
+           "provider": None, "output": {"kind": "text", "path": None},
+           "checks": [], "sensitivity": "public", "verify_model": False}
+    res = o2.dispatch(sub)
+    assert res["status"] == "done"
+    assert res["worker"] == "w-picked"
+    assert ("EXECUTOR", "w-picked") in seen_exec
+
+
+def test_dispatch_multi_worker_skips_failed_local_to_configured_cloud_worker(
+        env, tmp_path):
+    from core.model_gateway import ProviderConfig, load_gateway_configs
+    from core.orchestrator import Orchestrator
+
+    gw_file = tmp_path / "gw-timeout.json"
+    gw_file.write_text(json.dumps({
+        "providers": [{
+            "name": "cli-default-timeout",
+            "kind": "cli",
+            "cli_binary": "opencode",
+        }],
+    }), encoding="utf-8")
+    loaded = load_gateway_configs(str(gw_file))
+    cli_cfg = [c for c in loaded if c.name == "cli-default-timeout"][0]
+    assert cli_cfg.timeout == 90
+
+    class MultiGW:
+        configs = [
+            ProviderConfig("local-bad", "ollama", "http://localhost:11434", "m"),
+            ProviderConfig("cloud-worker", "cloud", "https://api.example.invalid/v1", "m"),
+        ]
+
+        def __init__(self):
+            self._roles = {}
+
+        def set_role_provider(self, role, name):
+            self._roles[role] = name
+
+        def role_provider(self, role):
+            return self._roles.get(role)
+
+        def complete(self, role, prompt, sensitivity):
+            assigned = self._roles.get(role)
+            if assigned == "local-bad":
+                return {"text": None, "provider": "cloud-worker", "role": role,
+                        "cost_estimate": 0.0, "needs_approval": True,
+                        "escalated": True}
+            if assigned == "cloud-worker":
+                return _ok("cloud output", "cloud-worker")
+            return {"text": None, "provider": None, "role": role,
+                    "cost_estimate": 0.0, "needs_approval": False,
+                    "escalated": False, "error": "none"}
+
+    orch = Orchestrator(
+        MultiGW(), workspace=env["ws"],
+        config={"architect": "cloud-worker",
+                "workers": ["local-bad", "cloud-worker"]})
+    res = orch.dispatch({
+        "title": "sub", "goal": "do", "context": "", "provider": None,
+        "output": {"kind": "text", "path": None}, "checks": [],
+        "sensitivity": "public", "verify_model": False,
+    })
+    assert res["status"] == "done"
+    assert res["worker"] == "cloud-worker"
+
+    # Approval is still enforced when the target provider is outside workers.
+    orch_strict = Orchestrator(
+        MultiGW(), workspace=env["ws"],
+        config={"architect": "local-bad", "workers": ["local-bad"]})
+    res_strict = orch_strict.dispatch({
+        "title": "sub", "goal": "do", "context": "", "provider": None,
+        "output": {"kind": "text", "path": None}, "checks": [],
+        "sensitivity": "public", "verify_model": False,
+    })
+    assert res_strict["status"] == "needs_approval"
+
+
+def test_async_text_run_exposes_live_reply_in_ram_without_persisting_to_memory(env):
+    import time
+
+    gw = FakeGateway(_configs("arch", "w1"), scripts={
+        "PLANNER": [_ok(_plan_json([{
+            "title": "Greet", "goal": "reply", "context": "",
+            "provider": "w1", "output": {"kind": "text"},
+            "checks": [], "sensitivity": "public", "verify_model": False,
+        }]), "arch")],
+        "EXECUTOR": [_ok("Hi there from live model!", "w1")],
+    })
+    daemon = _daemon(env, gw)
+    start = daemon.handle_request({
+        "auth": daemon.auth_token, "op": "orchestrator_run_async",
+        "task": "Hello", "workspace": str(env["ws"]),
+        "token": {"folders": [str(env["ws"])]},
+    })
+    assert start["ok"] is True
+    rid = start["run_id"]
+    run_view = None
+    for _ in range(50):
+        st = daemon.handle_request({
+            "auth": daemon.auth_token, "op": "orchestrator_status",
+            "run_id": rid,
+        })
+        if st.get("ok") and st["run"].get("status") == "done":
+            run_view = st["run"]
+            break
+        time.sleep(0.02)
+    assert run_view is not None
+    assert run_view["outputs"] == [{
+        "title": "Greet", "worker": "w1",
+        "text": "Hi there from live model!",
+    }]
+    # Summary and persisted Memory stay strictly free of output text (R-026).
+    assert "Hi there from live model!" not in json.dumps(run_view["summary"])
+    stored = Memory(env["state_dir"]).get(f"orchestrator:run:{rid}")
+    assert stored is not None
+    assert "Hi there from live model!" not in json.dumps(stored)
+
+
+

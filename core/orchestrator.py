@@ -25,12 +25,70 @@ Security notes (ADR-011, risks R-026–R-028):
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+def _parse_json_reply(text: str) -> Any | None:
+    """Parse JSON from an LLM reply, stripping optional markdown fences."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        pass
+    # Unwrap ```json ... ``` or ``` ... ``` blocks returned by real models.
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2 and lines[0].startswith("```"):
+            inner_lines = lines[1:]
+            if inner_lines and inner_lines[-1].strip() == "```":
+                inner_lines = inner_lines[:-1]
+            candidate = "\n".join(inner_lines).strip()
+            if candidate:
+                try:
+                    return json.loads(candidate)
+                except ValueError:
+                    stripped = candidate
+    # Last resort: extract first JSON object from leading/trailing prose.
+    first_brace = stripped.find("{")
+    last_brace = stripped.rfind("}")
+    if first_brace != -1 and last_brace > first_brace:
+        try:
+            return json.loads(stripped[first_brace:last_brace + 1])
+        except ValueError:
+            pass
+    return None
+
+
+def _gateway_complete(
+    gateway: Any,
+    role: str,
+    prompt: str,
+    sensitivity: str,
+    *,
+    provider: str | None = None,
+) -> Any:
+    """Call ``gateway.complete`` without stomping shared role state when possible."""
+    if provider is not None:
+        try:
+            sig = inspect.signature(gateway.complete)
+            if "provider" in sig.parameters:
+                return gateway.complete(
+                    role, prompt, sensitivity, provider=provider
+                )
+        except (TypeError, ValueError):
+            pass
+        gateway.set_role_provider(role, provider)
+    return gateway.complete(role, prompt, sensitivity)
 
 __all__ = [
     "Orchestrator",
@@ -47,7 +105,21 @@ _SENSITIVITY_STRICTNESS = {"public": 1, "personal": 2, "secret": 3}
 #: whole chain cooling down, or nothing available) rather than "this
 #: subtask failed". ``Gateway.complete`` reports exactly these phrases
 #: when the fallback chain is exhausted.
-_TRANSIENT_MARKERS = ("budget exceeded", "no provider available", "cooldown")
+_TRANSIENT_MARKERS = ("budget exceeded", "no provider available", "cooldown", "limit reached")
+
+
+def _is_limit_error(error: str | None) -> bool:
+    """True when an error string describes a CLI/API/budget limit reached."""
+    if not error:
+        return False
+    lowered = str(error).lower()
+    return any(
+        marker in lowered
+        for marker in (
+            "limit reached", "rate limit", "too many requests",
+            "429", "quota exceeded", "usage limit", "budget exceeded",
+        )
+    )
 
 #: "every"-mode approval wait (ADR-017): how often to re-check for a
 #: live exact approval, and the bound on the whole wait — the 600 s
@@ -134,6 +206,42 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _format_chat_history(history: list[dict] | None) -> str:
+    """Format bounded volatile RAM conversation turns for prompt context.
+
+    Strictly volatile — callers pass recent ``{"user": ..., "assistant": ...}``
+    turns held in daemon RAM only; never stored into Memory or summaries (R-026).
+    """
+    if not isinstance(history, list) or not history:
+        return ""
+    lines: list[str] = []
+    # Keep only the most recent 6 turns and cap per-turn lengths so prompts
+    # stay within small local model context windows.
+    for turn in history[-6:]:
+        if not isinstance(turn, dict):
+            continue
+        user_msg = str(turn.get("user") or "").strip()
+        asst_msg = str(turn.get("assistant") or "").strip()
+        if not user_msg and not asst_msg:
+            continue
+        if len(user_msg) > 400:
+            user_msg = user_msg[:400] + "..."
+        if len(asst_msg) > 1200:
+            asst_msg = asst_msg[:1200] + "..."
+        if user_msg:
+            lines.append(f"User: {user_msg}")
+        if asst_msg:
+            lines.append(f"Assistant: {asst_msg}")
+    if not lines:
+        return ""
+    return (
+        "Prior conversation in this chat session (volatile RAM context; use for "
+        "follow-up continuity, never persist into output files unless asked):\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
 class Orchestrator:
     """Decompose a task, dispatch subtasks to worker models, verify
     every output, and integrate only what passed verification.
@@ -213,8 +321,27 @@ class Orchestrator:
         self.state_dir = Path(state_dir) if state_dir is not None else None
         self.workspace = Path(workspace).resolve() if workspace is not None else Path.cwd().resolve()
         self.project = project or self.workspace.name
+        # Volatile in-memory text replies for live UI display only; never
+        # persisted into Memory or summary (R-026).
+        self.last_outputs: list[dict] = []
+        # Volatile per-run conversation history / thread id (R-026: RAM only).
+        self._chat_history: list[dict] = []
+        self._chat_id: str | None = None
+        # Volatile coarse phase label for live UI progress while running.
+        self.current_phase: str = ""
 
     # -- decomposition -------------------------------------------------
+
+    def _registered_tool_names(self) -> list[str]:
+        """Return valid OpenCobot runtime tool names for planner checks guidance."""
+        registry = getattr(self.runtime, "registry", None)
+        if isinstance(registry, dict) and registry:
+            return sorted(str(k) for k in registry.keys())
+        try:
+            from tools.definitions import TOOLS
+            return sorted(str(k) for k in TOOLS.keys())
+        except Exception:
+            return []
 
     def decompose(self, task: str, sensitivity: str | None = None) -> list[dict]:
         """Ask the architect for subtasks; retry once, then fall back
@@ -224,6 +351,12 @@ class Orchestrator:
         top-level task title — never the full history or a memory dump.
         """
         sensitivity = (sensitivity or self.sensitivity).lower()
+        history_block = _format_chat_history(getattr(self, "_chat_history", None))
+        tool_names = self._registered_tool_names()
+        tools_hint = (
+            f"Valid OpenCobot check tool names: {', '.join(tool_names)}. "
+            if tool_names else ""
+        )
         prompt = (
             "Decompose this task into subtasks and reply with JSON only, "
             "exactly {\"subtasks\": [{\"title\": ..., \"goal\": ..., "
@@ -233,21 +366,39 @@ class Orchestrator:
             "\"args\": {...}}], \"sensitivity\": \"public\"|\"personal\"|"
             "\"secret\", \"verify_model\": true|false}]}. "
             "Keep each subtask's context to what that subtask needs. "
+            f"{tools_hint}"
+            "Never use 'glob', 'read', 'grep', or 'bash' in checks, and use "
+            "\"checks\": [] unless an explicit runtime check is needed. "
+            "For conversational questions, code reviews, assessments, or "
+            "explanations without explicit file writes, use 1 concise text "
+            "subtask with output.kind='text', checks=[], and verify_model: false, "
+            "scoped to at most 2-3 key files unless exhaustive scanning or test execution was requested. "
+            "Do not invoke tools while planning. "
+            f"{history_block}"
             f"Task: {task}"
         )
         subtasks: list[dict] | None = None
         note = ""
         for attempt in range(2):
-            raw = self.gateway.complete("PLANNER", prompt, sensitivity)
+            raw = _gateway_complete(
+                self.gateway, "PLANNER", prompt, sensitivity,
+                provider=self.architect,
+            )
             if isinstance(raw, dict) and raw.get("needs_approval"):
                 note = "architect call needs approval"
                 break
+            err = raw.get("error") if isinstance(raw, dict) else None
+            if err:
+                note = str(err)
+                if _is_limit_error(note):
+                    break
             text = raw.get("text") if isinstance(raw, dict) else None
             if isinstance(text, str):
                 subtasks = self._parse_subtasks(text, task, sensitivity)
             if subtasks:
                 break
-            note = "architect returned unusable decomposition"
+            if not err:
+                note = "architect returned unusable decomposition"
             prompt += (" Your previous reply was not usable JSON in the "
                        "requested shape. Reply with JSON only.")
         if not subtasks:
@@ -281,9 +432,8 @@ class Orchestrator:
         entries is unusable); per-subtask sensitivity is clamped to
         the parent label (may only tighten, never loosen — R-027).
         """
-        try:
-            parsed = json.loads(text)
-        except ValueError:
+        parsed = _parse_json_reply(text)
+        if parsed is None:
             return None
         if isinstance(parsed, dict):
             parsed = parsed.get("subtasks")
@@ -369,26 +519,75 @@ class Orchestrator:
             previous = self.gateway.role_provider("EXECUTOR")
         except Exception:
             previous = None
+        known = [getattr(c, "name", None) for c in self.gateway.configs]
         if isinstance(hint, str) and hint:
-            known = [getattr(c, "name", None) for c in self.gateway.configs]
             if hint in known:
-                self.gateway.set_role_provider("EXECUTOR", hint)
-                worker = hint
+                candidates = [hint]
             else:
+                candidates = [None]
                 hint_note = f"unknown worker provider hint: {hint!r}"
+        else:
+            known_workers = [w for w in self.workers if w in known]
+            candidates = known_workers or [None]
+        history_block = _format_chat_history(getattr(self, "_chat_history", None))
         prompt = (
+            f"{history_block}"
             f"Task: {subtask.get('task', '')}\n"
             f"Subtask: {subtask.get('title', '')}\n"
             f"Goal: {subtask.get('goal', '')}\n"
             f"Context: {subtask.get('context', '')}"
         )
+        out_spec = subtask.get("output") if isinstance(subtask.get("output"), dict) else {}
+        checks_spec = subtask.get("checks") if isinstance(subtask.get("checks"), list) else []
+        if out_spec.get("kind") != "file" and not checks_spec:
+            prompt += (
+                "\nExecution constraint: Answer directly within the time budget "
+                "— make at most 2-3 quick targeted reads only if strictly needed; "
+                "do NOT exhaustively crawl directories or run test suites unless "
+                "explicitly requested, and output a clear, concise summary immediately."
+            )
         if feedback:
             prompt += f"\nPrevious attempt failed verification: {feedback}"
+        raw = None
+        used_legacy_setter = False
         try:
-            raw = self.gateway.complete("EXECUTOR", prompt, sensitivity)
+            try:
+                _complete_sig = inspect.signature(self.gateway.complete)
+                _supports_provider_kw = "provider" in _complete_sig.parameters
+            except (TypeError, ValueError):
+                _supports_provider_kw = False
+            for candidate_worker in candidates:
+                worker = candidate_worker
+                if candidate_worker is not None and not _supports_provider_kw:
+                    used_legacy_setter = True
+                raw = _gateway_complete(
+                    self.gateway, "EXECUTOR", prompt, sensitivity,
+                    provider=candidate_worker,
+                )
+                if not isinstance(raw, dict):
+                    continue
+                if raw.get("needs_approval"):
+                    # Only treat as unapproved cloud escalation if the target
+                    # provider is NOT one of the configured workers.
+                    ap_provider = raw.get("provider")
+                    if (
+                        hint is None
+                        and ap_provider in candidates
+                        and ap_provider != candidate_worker
+                    ):
+                        continue
+                    return {"status": "needs_approval", "worker": worker,
+                            "provider": ap_provider,
+                            "cost_estimate": raw.get("cost_estimate"),
+                            "hint_note": hint_note}
+                err = raw.get("error")
+                txt = raw.get("text")
+                if not err and isinstance(txt, str) and txt.strip():
+                    return {"status": "done", "worker": raw.get("provider") or worker,
+                            "output": txt, "hint_note": hint_note}
         finally:
-            # Restore the EXECUTOR assignment the caller had.
-            if previous is not None:
+            # Restore the EXECUTOR assignment only when legacy set_role_provider was used.
+            if used_legacy_setter and previous is not None:
                 try:
                     self.gateway.set_role_provider("EXECUTOR", previous)
                 except Exception:
@@ -396,11 +595,6 @@ class Orchestrator:
         if not isinstance(raw, dict):
             return {"status": "failed", "worker": worker,
                     "error": "worker returned an unexpected response",
-                    "hint_note": hint_note}
-        if raw.get("needs_approval"):
-            return {"status": "needs_approval", "worker": worker,
-                    "provider": raw.get("provider"),
-                    "cost_estimate": raw.get("cost_estimate"),
                     "hint_note": hint_note}
         error = raw.get("error")
         if error or not isinstance(raw.get("text"), str) or not raw["text"].strip():
@@ -441,16 +635,32 @@ class Orchestrator:
             return None
         return target
 
+    def _check_tool_level(self, tool_name: str) -> int | None:
+        registry = getattr(self.runtime, "registry", None)
+        if isinstance(registry, dict) and tool_name in registry:
+            spec = registry[tool_name]
+            lvl = spec.get("level") if isinstance(spec, dict) else getattr(spec, "level", None)
+            if isinstance(lvl, int):
+                return lvl
+        try:
+            from tools.definitions import get_tool
+            return get_tool(tool_name).level
+        except Exception:
+            return None
+
     def verify(
         self,
         subtask: dict,
         output_text: str,
         sensitivity: str | None = None,
+        *,
+        mode: str = "ask",
     ) -> dict:
         """Verify a worker output before it may be integrated.
 
         Deterministic shape checks always run; declared ``checks``
-        (policy-gated ``run_tool`` calls) run next; a VERIFIER-role
+        (policy-gated ``run_tool`` calls) run next (in ``mode="look"``,
+        only Level-0 read-only checks are allowed); a VERIFIER-role
         architect review runs only when the subtask asks for it. Any
         failure fails the verdict closed (no partial pass).
         """
@@ -475,43 +685,95 @@ class Orchestrator:
                         "evidence": f"file path escapes the workspace: {path!r}"}
         for check in subtask.get("checks") or []:
             methods.append("checks")
+            check_tool = check.get("tool") if isinstance(check, dict) else None
+            if not isinstance(check_tool, str) or not check_tool:
+                return {"passed": False, "method": "+".join(methods),
+                        "evidence": "declared check missing tool name"}
+            if mode == "look":
+                level = self._check_tool_level(check_tool)
+                if level is None or level > 0:
+                    return {
+                        "passed": False,
+                        "method": "+".join(methods),
+                        "evidence": (
+                            f"check {check_tool!r} blocked in look mode "
+                            "(only level 0 read-only checks are permitted)"
+                        ),
+                    }
             if self._run_tool is None:
                 return {"passed": False, "method": "+".join(methods),
                         "evidence": "declared check needs a runtime"}
             try:
                 outcome = self._run_tool(
-                    self.token, check["tool"], check.get("args", {}))
+                    self.token, check_tool, check.get("args", {}))
             except Exception as exc:
                 return {"passed": False, "method": "+".join(methods),
-                        "evidence": f"check {check['tool']!r} raised: {exc}"}
+                        "evidence": f"check {check_tool!r} raised: {exc}"}
             if not isinstance(outcome, dict) or not outcome.get("ok") \
                     or not outcome.get("verified"):
                 detail = ""
                 if isinstance(outcome, dict):
-                    detail = str(outcome.get("evidence") or
-                                 outcome.get("result") or "")
+                    decision_reason = ""
+                    decision = outcome.get("decision")
+                    if isinstance(decision, dict):
+                        decision_reason = str(decision.get("reason") or "")
+                    detail = str(
+                        outcome.get("evidence")
+                        or outcome.get("result")
+                        or decision_reason
+                        or ""
+                    )
                 return {"passed": False, "method": "+".join(methods),
-                        "evidence": f"check {check['tool']!r} failed: {detail}"}
-            evidence.append(f"check {check['tool']!r} passed")
+                        "evidence": f"check {check_tool!r} failed: {detail}"}
+            evidence.append(f"check {check_tool!r} passed")
         if subtask.get("verify_model"):
             methods.append("model-review")
             prompt = (
                 "Review this worker output for the subtask below and reply "
                 "with JSON only, exactly {\"verdict\": \"pass\" or "
-                "\"fail\", \"reason\": ...}. "
+                "\"fail\", \"reason\": ...}. Evaluate only the Output text "
+                "below; do not run tools or inspect files. "
                 f"Subtask: {subtask.get('title', '')}\n"
                 f"Goal: {subtask.get('goal', '')}\n"
                 f"Output:\n{output_text}"
             )
-            raw = self.gateway.complete("VERIFIER", prompt, sensitivity)
-            if not isinstance(raw, dict) or raw.get("needs_approval") \
-                    or raw.get("error") or not isinstance(raw.get("text"), str):
+            raw = _gateway_complete(self.gateway, "VERIFIER", prompt, sensitivity)
+            if isinstance(raw, dict) and raw.get("needs_approval"):
+                # When local VERIFIER backends are down and fallback hits the
+                # already-selected zero-cost architect (e.g. a configured CLI
+                # provider on a public run), run VERIFIER via that architect
+                # instead of failing with "unavailable: None". Paid or
+                # third-party cloud verifiers still fail closed for approval.
+                try:
+                    est_cost = float(raw.get("cost_estimate") or 0.0)
+                except (TypeError, ValueError):
+                    est_cost = 1.0
+                if (
+                    raw.get("provider") == self.architect
+                    and est_cost == 0.0
+                    and sensitivity != "secret"
+                ):
+                    raw = _gateway_complete(
+                        self.gateway, "VERIFIER", prompt, sensitivity,
+                        provider=self.architect,
+                    )
+            if not isinstance(raw, dict):
                 return {"passed": False, "method": "+".join(methods),
-                        "evidence": "verifier review unavailable: "
-                        f"{raw.get('error') if isinstance(raw, dict) else 'bad response'}"}
-            try:
-                parsed = json.loads(raw["text"])
-            except ValueError:
+                        "evidence": "verifier review unavailable: bad response"}
+            if raw.get("needs_approval"):
+                prov = raw.get("provider") or "cloud provider"
+                cost = raw.get("cost_estimate", 0.0)
+                return {"passed": False, "method": "+".join(methods),
+                        "evidence": (
+                            f"verifier review needs approval for {prov} "
+                            f"(estimated cost {cost})"
+                        )}
+            if raw.get("error") or not isinstance(raw.get("text"), str):
+                detail = raw.get("error") or "unexpected empty response"
+                return {"passed": False, "method": "+".join(methods),
+                        "evidence": f"verifier review unavailable: {detail}"}
+            parsed = _parse_json_reply(raw["text"])
+            if parsed is None:
                 return {"passed": False, "method": "+".join(methods),
                         "evidence": "verifier review was not usable JSON"}
             if not isinstance(parsed, dict) or parsed.get("verdict") != "pass":
@@ -779,7 +1041,10 @@ class Orchestrator:
 
     def run(self, task: str, sensitivity: str | None = None,
             mode: str = "ask", run_id: str | None = None,
-            should_stop: Any = None) -> dict:
+            should_stop: Any = None,
+            *,
+            chat_id: str | None = None,
+            history: list[dict] | None = None) -> dict:
         """Decompose, dispatch, verify and integrate one task.
 
         ``mode`` is ``"look"`` (file outputs are skipped, never
@@ -810,10 +1075,34 @@ class Orchestrator:
         sensitivity = (sensitivity or self.sensitivity).lower()
         run_id = run_id or uuid.uuid4().hex[:12]
         token_id = self._token_id()
+        self.last_outputs = []
+        clean_chat_id = (
+            chat_id.strip() if isinstance(chat_id, str) and chat_id.strip()
+            else None
+        )
+        self._chat_id = clean_chat_id
+        self._chat_history = list(history) if isinstance(history, list) else []
+        self.current_phase = "Planning steps…"
+        try:
+            return self._execute_run(
+                task, sensitivity, mode=mode, run_id=run_id,
+                token_id=token_id, should_stop=should_stop,
+                chat_id=clean_chat_id)
+        finally:
+            self._chat_history = []
+            self._chat_id = None
+            self.current_phase = ""
+
+    def _execute_run(
+        self, task: str, sensitivity: str, *, mode: str, run_id: str,
+        token_id: str | None, should_stop: Any, chat_id: str | None,
+    ) -> dict:
+        self.current_phase = "Planning steps…"
         subtasks = self.decompose(task, sensitivity)
         records: list[dict] = []
         passing_files: dict[str, list[dict]] = {}
         stopped = False
+        total_steps = len(subtasks)
         for index, subtask in enumerate(subtasks):
             if self._is_stopped(should_stop):
                 stopped = True
@@ -821,6 +1110,8 @@ class Orchestrator:
                     records.append(
                         self._stopped_record(remaining, sensitivity))
                 break
+            step_title = str(subtask.get("title") or "task")[:60]
+            self.current_phase = f"Step {index + 1}/{total_steps}: {step_title}"
             record: dict = {
                 "title": subtask.get("title"),
                 "provider_hint": subtask.get("provider"),
@@ -843,30 +1134,42 @@ class Orchestrator:
                     record["error"] = result.get("error")
             else:
                 output_text = result["output"]
-                verdict = self.verify(subtask, output_text, sensitivity)
+                self.current_phase = f"Verifying step {index + 1}/{total_steps}…"
+                verdict = self.verify(subtask, output_text, sensitivity,
+                                      mode=mode)
                 record["verdict"] = verdict
                 if not verdict["passed"]:
-                    # One re-dispatch with the evidence as feedback.
-                    retry = self.dispatch(
-                        subtask, sensitivity,
-                        feedback=verdict.get("evidence", ""))
-                    record["retry_dispatch"] = {
-                        k: v for k, v in retry.items() if k != "output"}
-                    if retry["status"] != "done":
-                        record["status"] = retry["status"]
-                        record["error"] = (retry.get("error")
-                                           or retry.get("reason"))
+                    ev = str(verdict.get("evidence") or "")
+                    non_retryable = (
+                        "unknown tool" in ev
+                        or "blocked in look mode" in ev
+                        or "declared check needs a runtime" in ev
+                    )
+                    if non_retryable:
+                        record["status"] = "failed"
+                        record["error"] = f"verification failed: {ev}"
                     else:
-                        output_text = retry["output"]
-                        record["worker"] = retry.get("worker")
-                        verdict = self.verify(subtask, output_text,
-                                              sensitivity)
-                        record["verdict"] = verdict
-                        if not verdict["passed"]:
-                            record["status"] = "failed"
-                            record["error"] = (
-                                "verification failed twice: "
-                                f"{verdict.get('evidence', '')}")
+                        # One re-dispatch with the evidence as feedback.
+                        retry = self.dispatch(
+                            subtask, sensitivity,
+                            feedback=ev)
+                        record["retry_dispatch"] = {
+                            k: v for k, v in retry.items() if k != "output"}
+                        if retry["status"] != "done":
+                            record["status"] = retry["status"]
+                            record["error"] = (retry.get("error")
+                                               or retry.get("reason"))
+                        else:
+                            output_text = retry["output"]
+                            record["worker"] = retry.get("worker")
+                            verdict = self.verify(subtask, output_text,
+                                                  sensitivity, mode=mode)
+                            record["verdict"] = verdict
+                            if not verdict["passed"]:
+                                record["status"] = "failed"
+                                record["error"] = (
+                                    "verification failed twice: "
+                                    f"{verdict.get('evidence', '')}")
                 if record["status"] == "pending":
                     # Verification passed (first try or retry).
                     record["output"] = output_text
@@ -892,6 +1195,12 @@ class Orchestrator:
                                 record["status"] = "verified"
                     else:
                         record["status"] = "done"
+                        if isinstance(output_text, str) and output_text.strip():
+                            self.last_outputs.append({
+                                "title": subtask.get("title"),
+                                "worker": record.get("worker"),
+                                "text": output_text,
+                            })
             if self._is_stopped(should_stop):
                 # After dispatch/verify: this subtask keeps the status
                 # it earned; the ones after it never start.
@@ -951,7 +1260,8 @@ class Orchestrator:
                                   mode=mode, token_id=token_id,
                                   stopped=stopped)
         self._record_run(run_id, task, sensitivity, summary, records,
-                         mode=mode, token_id=token_id, stopped=stopped)
+                         mode=mode, token_id=token_id, stopped=stopped,
+                         chat_id=chat_id)
         return summary
 
     def _summarize(
@@ -978,9 +1288,23 @@ class Orchestrator:
             else:
                 error = "run stopped"
         elif failed:
+            first_err = next(
+                (str(r.get("error") or "").strip()
+                 for r in records if r["status"] == "failed" and r.get("error")),
+                "",
+            )
             error = f"{len(failed)} subtask(s) failed: {', '.join(failed)}"
+            if first_err:
+                error += f" — {first_err[:360]}"
         elif queued:
+            first_reason = next(
+                (str(r.get("reason") or "").strip()
+                 for r in records if r["status"] == "queued" and r.get("reason")),
+                "",
+            )
             error = f"{len(queued)} subtask(s) queued: {', '.join(queued)}"
+            if first_reason:
+                error += f" — {first_reason[:360]}"
         elif needs_approval:
             error = ("approval needed for "
                      f"{', '.join(needs_approval)}")
@@ -1011,6 +1335,7 @@ class Orchestrator:
         summary: dict, records: list[dict],
         mode: str = "ask", token_id: str | None = None,
         stopped: bool = False,
+        chat_id: str | None = None,
     ) -> None:
         """Record the run in memory (best effort; never fails a run).
 
@@ -1051,27 +1376,41 @@ class Orchestrator:
             # (the nested dict is not subject to that check) — the
             # stored record still carries mode/token_id/stopped, via
             # its summary plus the top-level mode/stopped fields.
-            self.memory.store(f"orchestrator:run:{run_id}", {
+            run_record = {
                 "run_id": run_id, "task": task, "sensitivity": sensitivity,
                 "mode": mode,
+                "workspace": str(self.workspace),
                 "stopped": bool(stopped),
                 "ts": _now_iso(), "summary": stored_summary,
                 "subtasks": stored_subtasks,
-            })
-            self.memory.store(f"orchestrator:{self.project}:last_run", {
+            }
+            last_record = {
                 "run_id": run_id, "task": task, "ts": _now_iso(),
+                "workspace": str(self.workspace),
                 "summary": stored_summary,
                 "mode": mode,
                 "stopped": bool(stopped),
-            })
+            }
+            if isinstance(chat_id, str) and chat_id.strip():
+                run_record["chat_id"] = chat_id.strip()
+                last_record["chat_id"] = chat_id.strip()
+            self.memory.store(f"orchestrator:run:{run_id}", run_record)
+            self.memory.store(f"orchestrator:{self.project}:last_run", last_record)
         except Exception:
             pass
 
-    def retry_queued(self, run_id: str, sensitivity: str | None = None) -> dict:
+    def retry_queued(
+        self,
+        run_id: str,
+        sensitivity: str | None = None,
+        *,
+        should_stop=None,
+    ) -> dict:
         """Re-attempt a previous run's queued subtasks.
 
         Queued subtasks are re-dispatched (and verified + integrated
-        on success); the stored run record is updated in place.
+        subject to the stored ``mode``); the stored run record is
+        updated in place.
         """
         if self.memory is None:
             return {"ok": False, "run_id": run_id,
@@ -1082,6 +1421,7 @@ class Orchestrator:
                     "error": f"no stored run: {run_id!r}"}
         sensitivity = (sensitivity or stored.get("sensitivity")
                        or self.sensitivity).lower()
+        mode = str(stored.get("mode") or "ask")
         task = str(stored.get("task", ""))
         queued = [s for s in stored.get("subtasks", [])
                   if s.get("status") == "queued"]
@@ -1092,6 +1432,9 @@ class Orchestrator:
         retried: list[str] = []
         still_queued: list[str] = []
         for subtask in queued:
+            if self._is_stopped(should_stop):
+                still_queued.append(str(subtask.get("title")))
+                continue
             result = self.dispatch(subtask, sensitivity)
             if result["status"] == "queued":
                 still_queued.append(str(subtask.get("title")))
@@ -1100,16 +1443,32 @@ class Orchestrator:
                 subtask["status"] = result["status"]
                 retried.append(str(subtask.get("title")))
                 continue
-            verdict = self.verify(subtask, result["output"], sensitivity)
+            verdict = self.verify(subtask, result["output"], sensitivity,
+                                  mode=mode)
             if not verdict["passed"]:
                 subtask["status"] = "failed"
                 retried.append(str(subtask.get("title")))
                 continue
             if (subtask.get("output") or {}).get("kind") == "file":
-                outcome = self.integrate(subtask, result["output"], verdict)
-                subtask["status"] = (
-                    "integrated" if outcome.get("ok") and outcome.get("integrated")
-                    else "failed")
+                if mode == "look":
+                    subtask["status"] = "skipped"
+                elif mode == "every":
+                    candidate = {
+                        "record": subtask,
+                        "subtask": subtask,
+                        "output": result["output"],
+                        "verdict": verdict,
+                        "worker": result.get("worker"),
+                    }
+                    outcome = self._await_approval_and_integrate(
+                        candidate, sensitivity, should_stop)
+                    if outcome == "stopped":
+                        subtask["status"] = "stopped"
+                else:
+                    outcome = self.integrate(subtask, result["output"], verdict)
+                    subtask["status"] = (
+                        "integrated" if outcome.get("ok") and outcome.get("integrated")
+                        else "failed")
             else:
                 subtask["status"] = "done"
             retried.append(str(subtask.get("title")))

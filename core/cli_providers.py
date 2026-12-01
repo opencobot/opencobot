@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,15 @@ def _pinned_bin_dirs(config_dirs: tuple[str, ...] | list[str] | None = None) -> 
 CLI_ENV_ALLOWLIST = frozenset({
     "PATH", "HOME", "TMPDIR", "TEMP", "TMP",
     "LANG", "LC_ALL", "LC_CTYPE", "TERM", "USER", "LOGNAME",
+})
+
+# Non-secret Windows OS/runtime/profile variables required so native Windows
+# CLIs (e.g. Zig/Rust/Bun binaries like opencode.exe and npm .cmd shims) do not
+# crash with STATUS_STACK_BUFFER_OVERRUN (0xC0000409) or lose local CLI config.
+_WINDOWS_CLI_ENV_ALLOWLIST = frozenset({
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
 })
 
 # Names that look like credentials. Ambient variables matching these are
@@ -155,7 +165,11 @@ def _scrubbed_env(env: dict | None, bin_dirs: tuple[str, ...]) -> dict[str, str]
     into a variable it needs, and how tests point at fake binaries.
     """
     scrubbed: dict[str, str] = {}
-    for name in CLI_ENV_ALLOWLIST:
+    allowlist = (
+        CLI_ENV_ALLOWLIST | _WINDOWS_CLI_ENV_ALLOWLIST
+        if sys.platform == "win32" else CLI_ENV_ALLOWLIST
+    )
+    for name in allowlist:
         value = os.environ.get(name)
         if value is not None and not _is_secret_env_key(name):
             scrubbed[name] = value
@@ -166,6 +180,19 @@ def _scrubbed_env(env: dict | None, bin_dirs: tuple[str, ...]) -> dict[str, str]
     for d in list(bin_dirs) + list(DEFAULT_CLI_BIN_DIRS):
         if d and d not in path_dirs:
             path_dirs.append(d)
+    if sys.platform == "win32":
+        system_root = (
+            os.environ.get("SystemRoot")
+            or os.environ.get("WINDIR")
+            or r"C:\Windows"
+        )
+        for win_dir in (
+            str(Path(system_root) / "System32"),
+            system_root,
+            str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0"),
+        ):
+            if win_dir and win_dir not in path_dirs:
+                path_dirs.append(win_dir)
     scrubbed["PATH"] = os.pathsep.join(path_dirs)
     if env:
         scrubbed.update({str(k): str(v) for k, v in env.items()})
@@ -180,8 +207,8 @@ def _scrubbed_env(env: dict | None, bin_dirs: tuple[str, ...]) -> dict[str, str]
 BUILTIN_CLI_PROVIDERS: dict[str, dict] = {
     "opencode": {
         "cli_binary": "opencode",
-        "cli_argv_template": ["run", "{prompt}"],
-        "cli_prompt_via": "arg",
+        "cli_argv_template": ["run"],
+        "cli_prompt_via": "stdin",
         "cli_output": "stdout",
         "egress": "local-only",
     },
@@ -218,6 +245,69 @@ BUILTIN_CLI_PROVIDERS: dict[str, dict] = {
 
 class CliProviderError(Exception):
     """The CLI provider could not produce output (timeout, exit, bad output)."""
+
+
+class CliProviderLimitError(CliProviderError):
+    """Raised when a CLI tool/model reports rate-limit or quota exhaustion."""
+
+    def __init__(
+        self,
+        tool_name: str,
+        model_name: str,
+        provider_name: str | None = None,
+        detail: str = "",
+    ):
+        self.tool_name = tool_name
+        self.model_name = model_name
+        self.provider_name = provider_name or tool_name
+        self.detail = detail
+        super().__init__(
+            format_limit_reached(
+                tool_name, model_name,
+                provider_name=provider_name, detail=detail,
+            )
+        )
+
+
+_LIMIT_ERROR_RE = re.compile(
+    r"(?:rate[\s_-]*limit|too many requests|\bhttp\s*429\b|\b429\b|"
+    r"quota[\s_-]*exceeded|insufficient[\s_-]*quota|"
+    r"(?:usage|request|token|model|api|credit|account|daily|monthly|rate)\s+"
+    r"limit(?:\s+reached|\s+exceeded)?|"
+    r"limit[\s_-]*reached|usage[\s_-]*cap|credit balance|"
+    r"resource[\s_-]*exhausted|exceeded your current quota)",
+    re.IGNORECASE,
+)
+_ZERO_EXIT_LIMIT_PREFIX_RE = re.compile(
+    r"^\s*(?:error|api\s*error|warning|rate[\s_-]*limit|usage[\s_-]*limit|"
+    r"quota|http\s*429|429\b|too many requests|limit[\s_-]*reached)",
+    re.IGNORECASE,
+)
+
+
+def is_limit_reached_text(text: str) -> bool:
+    """True when CLI/HTTP error text indicates rate-limit or quota exhaustion."""
+    return bool(isinstance(text, str) and text.strip() and _LIMIT_ERROR_RE.search(text))
+
+
+def format_limit_reached(
+    tool_name: str,
+    model_name: str,
+    *,
+    provider_name: str | None = None,
+    detail: str = "",
+) -> str:
+    """Human-readable rate/usage-limit message naming both tool and model."""
+    tool = str(tool_name or provider_name or "unknown").strip()
+    model = str(model_name or tool).strip()
+    prov = str(provider_name or "").strip()
+    msg = f"Limit reached for tool '{tool}' and model '{model}'"
+    if prov and prov != tool:
+        msg += f" (provider '{prov}')"
+    clean_detail = redact_secrets(str(detail or "").strip())[:220]
+    if clean_detail:
+        msg += f": {clean_detail}"
+    return msg
 
 
 def builtin_cli_config(name: str, **overrides) -> "ProviderConfig":
@@ -274,10 +364,13 @@ def _resolve_binary(binary: str, bin_dirs: tuple[str, ...] | None = None) -> str
     if sys.platform == "win32":
         # Windows executables carry an extension (.exe/.bat/.cmd):
         # the allowlist is about the binary's stem, and shutil.which
-        # finds the file via PATHEXT. (On POSIX the name is used as-is.)
+        # finds the file via PATHEXT. NTFS filenames are case-insensitive.
         if Path(binary).suffix.lower() in _WINDOWS_EXECUTABLE_SUFFIXES:
             name = Path(binary).stem
-    if name not in ALLOWED_BINARIES:
+        name_key = name.lower()
+    else:
+        name_key = name
+    if name_key not in ALLOWED_BINARIES:
         raise CliProviderError(
             f"CLI binary {binary!r} is not in the allowlist "
             f"({sorted(ALLOWED_BINARIES)})"
@@ -303,7 +396,7 @@ def _comspec() -> str:
     Read from the parent process environment (the daemon's own env),
     never the scrubbed child env; falls back to the System32 path.
     """
-    comspec = os.environ.get("COMSPEC")
+    comspec = (os.environ.get("COMSPEC") or "").strip()
     if comspec:
         return comspec
     system_root = os.environ.get("SystemRoot", r"C:\Windows")
@@ -424,6 +517,102 @@ def _extract_output(config: "ProviderConfig", stdout: str) -> str:
     raise CliProviderError(f"unsupported cli_output: {mode!r}")
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Force-terminate ``proc`` and any spawned descendants without pipe deadlock.
+
+    On Windows, a ``.bat``/``.cmd`` CLI runs inside ``cmd.exe /c ...``, which
+    spawns grandchild ``.exe``/``node.exe`` workers inheriting the stdout/stderr
+    pipes. Killing ``cmd.exe`` alone leaves those grandchildren alive holding
+    the pipes open, causing ``subprocess.run()``'s cleanup ``communicate()``
+    to block indefinitely after ``TimeoutExpired``. Run ``taskkill /F /T``
+    *before* killing ``proc`` and close pipe handles explicitly.
+    """
+    if proc.pid:
+        if sys.platform == "win32":
+            system_root = (
+                os.environ.get("SystemRoot")
+                or os.environ.get("WINDIR")
+                or r"C:\Windows"
+            )
+            taskkill = str(Path(system_root) / "System32" / "taskkill.exe")
+            if not Path(taskkill).is_file():
+                taskkill = "taskkill.exe"
+            try:
+                _ORIG_SUBPROCESS_RUN(
+                    [taskkill, "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    shell=False,
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _run_cli_subprocess(
+    command: list[str] | str,
+    stdin_bytes: bytes | None,
+    timeout: int,
+    run_env: dict[str, str],
+) -> tuple[int, bytes, bytes]:
+    """Execute the CLI command with bounded tree-kill timeout enforcement."""
+    # Preserve monkeypatch.setattr(subprocess, "run", ...) hooks in tests.
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            command,
+            input=stdin_bytes,
+            capture_output=True,
+            timeout=timeout,
+            shell=False,
+            env=run_env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    popen_kwargs: dict = {
+        "stdin": subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "shell": False,
+        "env": run_env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(command, **popen_kwargs)
+    try:
+        stdout_b, stderr_b = proc.communicate(input=stdin_bytes, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        raise
+    except Exception:
+        _terminate_process_tree(proc)
+        raise
+    return proc.returncode, stdout_b or b"", stderr_b or b""
+
+
 def run_cli_provider(
     config: "ProviderConfig",
     prompt: str,
@@ -450,18 +639,10 @@ def run_cli_provider(
         # R-010: the child gets a scrubbed environment (allowlist only),
         # never the ambient os.environ with its API keys and tokens.
         run_env = _scrubbed_env(env, bin_dirs)
+        stdin_bytes = prompt.encode("utf-8") if config.cli_prompt_via == "stdin" else None
         try:
-            proc = subprocess.run(
-                command,
-                input=prompt.encode("utf-8") if config.cli_prompt_via == "stdin" else None,
-                capture_output=True,
-                timeout=timeout,
-                # Never a shell: an argv list, or on Windows a verbatim
-                # cmd.exe command string for .bat/.cmd providers (str
-                # bypasses list2cmdline; cmd.exe is the explicit
-                # program, not a shell).
-                shell=False,
-                env=run_env,
+            returncode, stdout_b, stderr_b = _run_cli_subprocess(
+                command, stdin_bytes, timeout, run_env
             )
         except subprocess.TimeoutExpired as exc:
             raise CliProviderError(
@@ -469,16 +650,40 @@ def run_cli_provider(
             ) from exc
         except OSError as exc:
             raise CliProviderError(f"could not run CLI provider {config.name!r}: {exc}") from exc
-        if proc.returncode != 0:
-            stderr = proc.stderr.decode("utf-8", "replace").strip()
-            # R-011: stderr is untrusted CLI output -- redact anything
-            # credential-looking before it enters the exception (and
-            # from there gateway error results and logs).
-            detail = f": {redact_secrets(stderr)[:200]}" if stderr else ""
+        stdout_text = stdout_b.decode("utf-8", "replace")
+        stderr_text = stderr_b.decode("utf-8", "replace").strip()
+        tool_name = (
+            Path(config.cli_binary or config.name).stem
+            if (config.cli_binary or config.name) else config.name
+        )
+        model_name = config.model or config.name
+        if returncode != 0:
+            # R-011: stderr/stdout from CLI are untrusted -- redact before
+            # surfacing in errors or logs.
+            combined = "\n".join(p for p in (stderr_text, stdout_text.strip()) if p)
+            raw_detail = stderr_text or stdout_text.strip()
+            if is_limit_reached_text(combined):
+                raise CliProviderLimitError(
+                    tool_name, model_name,
+                    provider_name=config.name,
+                    detail=raw_detail,
+                )
+            detail = f": {redact_secrets(raw_detail)[:200]}" if raw_detail else ""
             raise CliProviderError(
-                f"CLI provider {config.name!r} exited with code {proc.returncode}{detail}"
+                f"CLI provider {config.name!r} exited with code {returncode}{detail}"
             )
-        return _extract_output(config, proc.stdout.decode("utf-8", "replace"))
+        out = _extract_output(config, stdout_text)
+        if (
+            len(out) <= 400
+            and _ZERO_EXIT_LIMIT_PREFIX_RE.search(out)
+            and is_limit_reached_text(out)
+        ):
+            raise CliProviderLimitError(
+                tool_name, model_name,
+                provider_name=config.name,
+                detail=out,
+            )
+        return out
     finally:
         if temp_path:
             try:

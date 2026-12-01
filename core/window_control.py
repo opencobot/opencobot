@@ -859,6 +859,7 @@ _UIA_FOREGROUND_TYPE = (
 )
 
 _UIA_LIST_SCRIPT = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
     "Add-Type -AssemblyName UIAutomationClient; "
     + _UIA_FOREGROUND_TYPE
     + "; $root = [System.Windows.Automation.AutomationElement]::RootElement; "
@@ -903,7 +904,8 @@ _UIA_FOCUS_SCRIPT = (
 def _uia_run(argv: list[str], timeout: int = _UIA_TIMEOUT_S) -> subprocess.CompletedProcess:
     """Run an argv array. No shell, ever. Patchable seam for tests."""
     return subprocess.run(
-        argv, capture_output=True, text=True, timeout=timeout, shell=False,
+        argv, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout, shell=False,
     )
 
 

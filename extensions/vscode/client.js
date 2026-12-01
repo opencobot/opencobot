@@ -113,6 +113,9 @@ function request(stateDir, req, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
     socket.on('error', (err) => {
       done(new Error(`cannot reach the daemon at ${address}: ${err.message}`));
     });
+    socket.on('close', () => {
+      done(new Error('daemon closed connection before replying'));
+    });
   });
 }
 

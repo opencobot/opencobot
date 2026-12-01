@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,11 @@ from typing import Any
 from .memory import default_state_dir
 
 _REDACT_MARKERS = ("secret", "password", "token", "api_key", "api-key")
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)(\b(?:secret|password|token|api[_-]?key|authorization)\s*[=:]\s*)(?:Bearer\s+)?([^\s\"']+)"
+    r"|(\bBearer\s+)([A-Za-z0-9._\-]{12,})"
+    r"|\b(sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z\-_]{20,})"
+)
 
 # Tools whose successful output is untrusted content entering model
 # context (R-020, SECURITY.md invariant 4). After one of these returns
@@ -113,13 +119,36 @@ def _tool_attr(tool: Any, name: str, default: Any = None) -> Any:
     return getattr(tool, name, default)
 
 
+def _redact_string(text: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1) + "[REDACTED]"
+        if match.group(3) is not None:
+            return match.group(3) + "[REDACTED]"
+        return "[REDACTED]"
+
+    return _INLINE_SECRET_RE.sub(_sub, text)
+
+
+def _redact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _redact_args(value)
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, str):
+        return _redact_string(value)
+    return value
+
+
 def _redact_args(args: dict) -> dict:
     redacted = {}
     for key, value in args.items():
         if isinstance(key, str) and any(m in key.lower() for m in _REDACT_MARKERS):
             redacted[key] = "[REDACTED]"
         else:
-            redacted[key] = value
+            redacted[key] = _redact_value(value)
     return redacted
 
 
@@ -185,8 +214,11 @@ def _policy_killed(policy: Any) -> tuple[bool, str]:
 def _token_workdir(token: Any, state_dir: Path) -> Path:
     """First scoped folder from a capability token, else the state dir.
 
-    Accepts a dict token (``folders`` / ``scope.folders`` / ``workdir``)
-    or a CapabilityToken-like object with a ``scope_folders`` attribute.
+    Accepts a dict token (``folders`` / ``scope.folders`` / ``scope_folders``)
+    or a CapabilityToken-like object with a ``scope_folders`` attribute. When
+    both scope folders and ``workdir`` are given, ``workdir`` is only honoured
+    if it resolves inside one of the scoped folders so a mismatched ``workdir``
+    never diverges from policy scope checks.
     """
     folders: Any = None
     workdir: Any = None
@@ -202,12 +234,23 @@ def _token_workdir(token: Any, state_dir: Path) -> Path:
     else:
         folders = getattr(token, "scope_folders", None)
         workdir = getattr(token, "workdir", None)
-    if isinstance(workdir, str) and workdir:
-        return Path(workdir)
-    if isinstance(folders, (list, tuple)) and folders:
-        first = folders[0]
-        if isinstance(first, str) and first:
-            return Path(first)
+    folder_paths = [
+        Path(f) for f in folders
+        if isinstance(f, (str, Path)) and str(f)
+    ] if isinstance(folders, (list, tuple)) else []
+    if isinstance(workdir, (str, Path)) and str(workdir):
+        wpath = Path(workdir)
+        if not folder_paths:
+            return wpath
+        try:
+            wresolved = wpath.expanduser().resolve()
+            for root in folder_paths:
+                if wresolved.is_relative_to(root.expanduser().resolve()):
+                    return wpath
+        except (OSError, RuntimeError):
+            pass
+    if folder_paths:
+        return folder_paths[0]
     return state_dir
 
 
