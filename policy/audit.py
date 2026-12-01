@@ -81,9 +81,23 @@ def _entry_hash(entry_without_hash: dict) -> str:
     ).hexdigest()
 
 
-# Process-local fallback lock, used only when neither fcntl nor msvcrt
-# is importable. It serialises threads inside this process only.
+# Process-local lock protecting ``msvcrt.locking`` from same-process thread
+# contention / EDEADLK collisions on Windows, plus fallback when neither fcntl
+# nor msvcrt is importable.
 _fallback_thread_lock = threading.Lock()
+_path_locks_guard = threading.Lock()
+_path_locks: dict[str, threading.Lock] = {}
+
+
+def _lock_for_file(f) -> threading.Lock:
+    name = getattr(f, "name", None)
+    key = os.path.realpath(str(name)) if name is not None else f"<fd:{id(f)}>"
+    with _path_locks_guard:
+        lock = _path_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _path_locks[key] = lock
+        return lock
 
 
 @contextmanager
@@ -97,14 +111,10 @@ def _exclusive_lock(f):
     - POSIX (``fcntl`` available): ``fcntl.flock(LOCK_EX)`` — the
       original behaviour, unchanged. Whole-file, blocking, released
       with ``LOCK_UN``.
-    - Windows (``msvcrt`` available): ``msvcrt.locking(fd, LK_LOCK, 1)``
-      on byte 0 — the closest stdlib equivalent to ``flock``. It is a
-      blocking, cross-process byte-range lock: ``LK_LOCK`` waits until
-      the range is free, and the locked range may extend beyond EOF,
-      so it works on an empty audit log. The same 1-byte range at the
-      same offset is locked and unlocked by every cooperating process,
-      and the read-seq/write critical section runs inside it, exactly
-      as with ``flock``.
+    - Windows (``msvcrt`` available): per-path in-process ``threading.Lock``
+      followed by ``msvcrt.locking(fd, LK_LOCK, 1)`` on byte 0 — prevents
+      same-process thread lock contention / EDEADLK while coordinating across
+      processes on byte 0.
     - Neither available: a process-local ``threading.Lock``. This only
       serialises threads in this process — concurrent *processes*
       could interleave appends and break the hash chain. It exists so
@@ -127,13 +137,15 @@ def _exclusive_lock(f):
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
     elif msvcrt is not None:
-        f.seek(0)
-        msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-        try:
-            yield
-        finally:
+        thread_lock = _lock_for_file(f)
+        with thread_lock:
             f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         with _fallback_thread_lock:
             yield

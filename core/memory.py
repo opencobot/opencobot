@@ -20,16 +20,31 @@ def default_state_dir() -> Path:
     return Path(os.environ.get("OPENCOBOT_STATE") or "~/.opencobot").expanduser()
 
 
-def _check_no_secrets(key: str, value: dict | None = None) -> None:
-    """Reject keys (and top-level value keys) that look like secret names."""
+_SAFE_ID_SUBKEYS = frozenset({"token_id"})
+
+
+def _check_no_secrets(key: str, value: object = None) -> None:
+    """Reject keys and any nested dict keys that look like secret names."""
     if any(marker in key.lower() for marker in _SECRET_MARKERS):
         raise ValueError("secrets must not be stored in memory")
-    if isinstance(value, dict):
-        for subkey in value:
-            if isinstance(subkey, str) and any(
-                marker in subkey.lower() for marker in _SECRET_MARKERS
-            ):
-                raise ValueError("secrets must not be stored in memory")
+
+    def _walk(item: object) -> None:
+        if isinstance(item, dict):
+            for subkey, subval in item.items():
+                if (
+                    isinstance(subkey, str)
+                    and subkey.lower() not in _SAFE_ID_SUBKEYS
+                    and any(
+                        marker in subkey.lower() for marker in _SECRET_MARKERS
+                    )
+                ):
+                    raise ValueError("secrets must not be stored in memory")
+                _walk(subval)
+        elif isinstance(item, (list, tuple)):
+            for elem in item:
+                _walk(elem)
+
+    _walk(value)
 
 
 class Memory:

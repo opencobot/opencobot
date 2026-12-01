@@ -1394,6 +1394,7 @@ def test_v4_chat_post_validation_and_daemon_unreachable(server, monkeypatch):
              "mode": "ask"}, headers={"Accept": "text/html"})
         assert status == 403
         assert "read-only" in body.lower()
+        assert "/settings?section=safety" in body
     finally:
         fetch_auth(server, "/api/readonly", method="POST",
                    data={"enabled": False})
@@ -1426,7 +1427,7 @@ def test_v4_chat_post_starts_run(server, monkeypatch):
         {"message": "list my files", "workspace": os.getcwd(),
          "model": "auto", "mode": "ask"}, headers={"Accept": "text/html"})
     assert status == 303
-    assert location == "/runs/run-123"
+    assert location == "/?run=run-123#turn-run-123"
     run_calls = [f for op, f in seen if op == "orchestrator_run_async"]
     assert len(run_calls) == 1
     call = run_calls[0]
@@ -1538,3 +1539,604 @@ def test_v4_remaining_settings_actions(server, tmp_path, monkeypatch):
                                 {"path": "/tmp/ws2", "access": "wide-open",
                                  "section": "workspaces"})
     assert status == 400
+
+
+def test_ui_polish_login_html_errors_and_dark_mode(server):
+    # Unauthenticated GET / has styled auth card, viewport, and theme support.
+    status, body = fetch(server["port"], "/", token=None,
+                         headers={"Cookie": "theme=dark"})
+    assert status == 401
+    assert 'class="dark"' in body
+    assert "<style>" in body
+    assert "viewport" in body
+    assert "daemon auth token" in body
+    assert "<script" not in body.lower() and "cdn" not in body.lower()
+
+    # Browser POST /login with bad token gets styled HTML error (401), not raw JSON.
+    _short_limiter(server, max_failures=2, window_seconds=60)
+    req_hdrs = {"Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "text/html"}
+    bad_body = urllib.parse.urlencode({"token": "wrong"}).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{server['port']}/login",
+        data=bad_body, headers=req_hdrs, method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise AssertionError("expected 401")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 401
+        err_html = exc.read().decode("utf-8")
+        assert "Invalid daemon auth token" in err_html
+        assert "<form" in err_html
+    # Trigger 429 throttle and verify browser gets styled HTML 429 too.
+    for _ in range(2):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server['port']}/login",
+            data=bad_body, headers=req_hdrs, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as exc:
+            last_code = exc.code
+            last_html = exc.read().decode("utf-8")
+    assert last_code == 429
+    assert "Too many failed login attempts" in last_html
+    assert "<form" in last_html
+
+
+def test_ui_polish_topbar_theme_redirect_and_multi_run_chat_history(server):
+    # Topbar theme toggle supports safe same-site `next` redirect.
+    status, _, location = _post_form_no_redirect(
+        server, "/settings/general",
+        {"theme": "dark", "next": "/"},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/"
+    # Unsafe external `next` falls back to /settings?section=general.
+    status, _, location = _post_form_no_redirect(
+        server, "/settings/general",
+        {"theme": "light", "next": "https://evil.example/"},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/settings?section=general"
+
+    # Multiple stored runs in the same project appear in chat history and /runs/<id>.
+    memory = Memory(server["state_dir"])
+    memory.store("orchestrator:run:run-old", {
+        "run_id": "run-old", "task": "First workspace prompt",
+        "ts": "2026-11-30T01:00:00+00:00", "mode": "look",
+        "summary": {"ok": True, "subtasks": [{"title": "Inspect", "status": "done"}]}})
+    memory.store("orchestrator:run:run-new", {
+        "run_id": "run-new", "task": "Second workspace prompt",
+        "ts": "2026-11-30T02:00:00+00:00", "mode": "ask",
+        "summary": {"ok": True, "subtasks": [{"title": "Apply", "status": "integrated"}],
+                    "integrated": ["README.md"]}})
+    memory.store("orchestrator:proj:last_run", {
+        "run_id": "run-new", "task": "Second workspace prompt",
+        "ts": "2026-11-30T02:00:00+00:00",
+        "summary": {"ok": True}})
+
+    status, body = fetch_auth(server, "/", headers={"Cookie": "theme=dark"})
+    assert status == 200
+    assert 'class="dark"' in body
+    assert "viewport" in body
+    assert "First workspace prompt" in body
+    assert "Second workspace prompt" in body
+    assert '<details class="tools-drawer">' in body
+    assert "<script" not in body.lower() and "cdn" not in body.lower()
+
+    # Older run not in last_run is still reachable at /runs/run-old.
+    status, run_body = fetch_auth(server, "/runs/run-old",
+                                    headers={"Cookie": "theme=dark"})
+    assert status == 200
+    assert 'class="dark"' in run_body
+    assert "First workspace prompt" in run_body
+    assert "<script" not in run_body.lower() and "cdn" not in run_body.lower()
+
+    # One-time token page also honors dark theme and viewport.
+    status, tok_body = fetch_form_auth(
+        server, "/api/tokens",
+        _token_fields(scope_folders=str(server["state_dir"])),
+        headers={"Accept": "text/html", "Cookie": "theme=dark"})
+    assert status == 200
+    assert 'class="dark"' in tok_body
+    assert "viewport" in tok_body
+    assert "<script" not in tok_body.lower() and "cdn" not in tok_body.lower()
+
+
+def test_ui_polish_codex_hero_light_optin_and_fast_home(server, monkeypatch):
+    # Dark theme is the default; theme=light opts into light mode.
+    status, dark_default = fetch_auth(server, "/")
+    assert status == 200
+    assert '<html class="dark">' in dark_default
+    assert "What should we build in" in dark_default
+
+    status, light_body = fetch_auth(server, "/",
+                                    headers={"Cookie": "theme=light"})
+    assert status == 200
+    assert '<html class="light">' in light_body
+
+    # ?new=1 renders the fresh hero even when prior runs exist, while
+    # keeping prior runs in the sidebar Recents list.
+    Memory(server["state_dir"]).store("orchestrator:run:run-hist", {
+        "run_id": "run-hist", "task": "Previous task title",
+        "ts": "2026-11-30T03:00:00+00:00", "summary": {"ok": True}})
+    status, new_body = fetch_auth(server, "/?new=1")
+    assert status == 200
+    assert "What should we build in" in new_body
+    assert "Previous task title" in new_body
+
+    # GET / never blocks on network provider reachability probes.
+    backend = server["server"].RequestHandlerClass.backend
+    monkeypatch.setattr(
+        backend, "providers_enriched",
+        lambda: (_ for _ in ()).throw(AssertionError("GET / must not ping providers")),
+    )
+    status, fast_body = fetch_auth(server, "/")
+    assert status == 200
+    assert "OpenCobot" in fast_body
+
+
+def test_ui_polish_project_idea_architecture_views(server):
+    # Home renders the multi-model Agent Team, policyd pipeline, network-OFF
+    # badge, and 1-click read-only / kill switch controls.
+    status, home = fetch_auth(server, "/?new=1")
+    assert status == 200
+    for expected in (
+        "Agent Team", "Architect", "Workers", "policyd",
+        "Verify + Audit", "Token network: OFF",
+        'action="/api/kill"', 'action="/api/readonly"',
+    ):
+        assert expected in home
+    assert "<script" not in home.lower() and "cdn" not in home.lower()
+
+    # Settings > Models highlights Architect + Workers (local, CLI, cloud)
+    # and never exposes password/secret/token inputs.
+    status, models_body = fetch_auth(server, "/settings?section=models")
+    assert status == 200
+    for expected in (
+        "Agent Team", "OpenCode", "GPT CLI", "Amazon Q", "Kiro",
+        '<select id="mod-kind" name="kind">',
+        'value="ollama"', 'value="cli"', 'value="cloud"',
+    ):
+        assert expected in models_body
+    lower_models = models_body.lower()
+    for forbidden in (
+        'type="password"', 'name="api_key"', 'name="key"',
+        'name="secret"', 'name="token"', "<script", "cdn",
+    ):
+        assert forbidden not in lower_models
+
+    # Settings > Safety keeps the user on Safety after toggling controls.
+    status, safety_body = fetch_auth(server, "/settings?section=safety")
+    assert status == 200
+    assert 'action="/api/kill"' in safety_body
+    assert 'action="/api/readonly"' in safety_body
+    assert safety_body.count('name="next" value="/settings?section=safety"') >= 2
+    assert "<script" not in safety_body.lower() and "cdn" not in safety_body.lower()
+
+    # Settings > System health shows the OpenCobot execution pipeline.
+    status, sys_body = fetch_auth(server, "/settings?section=system")
+    assert status == 200
+    for expected in (
+        "OpenCobot Execution Pipeline", "Agent Runtime",
+        "Model Gateway", "policyd", "Verify + Audit",
+    ):
+        assert expected in sys_body
+    assert "<script" not in sys_body.lower() and "cdn" not in sys_body.lower()
+
+    # Run detail renders Execution & Safety Proof + per-step verdict pills.
+    Memory(server["state_dir"]).store("orchestrator:run:run-proof", {
+        "run_id": "run-proof",
+        "task": "Audit repository safety",
+        "mode": "team",
+        "sensitivity": "secret",
+        "ts": "2026-11-30T04:00:00+00:00",
+        "subtasks": [
+            {
+                "title": "Read file", "worker": "local-qwen", "status": "done",
+                "verdict": {"verified": True, "detail": "Hash matched"},
+            },
+            {
+                "title": "Run check", "worker": "opencode-cli", "status": "failed",
+                "verdict": {"verified": False, "detail": "Check mismatch"},
+            },
+        ],
+        "summary": {"ok": False},
+    })
+    status, run_body = fetch_auth(server, "/runs/run-proof")
+    assert status == 200
+    for expected in (
+        "Execution &amp; Safety Proof", "Token network: OFF",
+        "Mode: team", "Sensitivity: secret",
+        "Verified steps: 1", "Failed checks: 1",
+        "/settings?section=audit", ">verified<", ">verify failed<",
+        "Hash matched", "Check mismatch",
+    ):
+        assert expected in run_body
+    assert "<script" not in run_body.lower() and "cdn" not in run_body.lower()
+
+
+def test_ui_polish_add_cli_model_from_settings_and_api(
+        server, tmp_path, monkeypatch):
+    from tests._cli_fakes import write_cli_fake
+
+    fakes = _install_settings_fakes(server, monkeypatch)
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    bin_dir = tmp_path / "cli-bin"
+    bin_dir.mkdir()
+    write_cli_fake(
+        bin_dir, "opencode",
+        'printf "ok\\n"\n', '@echo ok\n')
+    write_cli_fake(
+        bin_dir, "gpt",
+        'printf "ok\\n"\n', '@echo ok\n')
+
+    # Settings > Models form exposes CLI options without any secret inputs.
+    status, page = fetch_auth(server, "/settings?section=models")
+    assert status == 200
+    for expected in (
+        'name="cli_binary"', 'name="cli_binary_dirs"',
+        'name="cli_argv_template"', 'name="cli_prompt_via"',
+        'name="cli_output"',
+    ):
+        assert expected in page
+    lower_page = page.lower()
+    for forbidden in (
+        'type="password"', 'name="api_key"', 'name="key"',
+        'name="secret"', 'name="token"', "<script", "cdn",
+    ):
+        assert forbidden not in lower_page
+
+    # Add a CLI model via Settings form.
+    status, body = fetch_form_auth(
+        server, "/settings/models/add",
+        {"name": "my-opencode", "kind": "cli", "cli_binary": "opencode",
+         "cli_binary_dirs": str(bin_dir), "egress": "local-only",
+         "section": "models"})
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+    entries = json.loads(gw_path.read_text(encoding="utf-8"))["providers"]
+    assert [e["name"] for e in entries] == ["my-opencode"]
+    assert entries[0]["cli_binary"] == "opencode"
+    assert entries[0]["cli_argv_template"] == ["run"]
+    assert entries[0]["cli_prompt_via"] == "stdin"
+    assert entries[0]["cli_binary_dirs"] == [str(bin_dir)]
+    assert entries[0]["egress"] == "local-only"
+    assert any(a == "provider_added" for a, _ in fakes["calls"])
+
+    # Card renders CLI binary + Reachable badge once binary exists in pinned dir.
+    status, updated_page = fetch_auth(server, "/settings?section=models")
+    assert status == 200
+    assert "my-opencode" in updated_page
+    assert "Binary: <code>opencode</code>" in updated_page
+    assert "CLI Agent" in updated_page
+    assert "Reachable" in updated_page
+
+    # Negative validation paths: disallowed binary, non-CLI kind with CLI options,
+    # and missing pinned folder all fail with 400 and leave config untouched.
+    before_bytes = gw_path.read_bytes()
+    for bad_form in (
+        {"name": "bad-bin", "kind": "cli", "cli_binary": "bash",
+         "egress": "local-only", "section": "models"},
+        {"name": "bad-kind-mix", "kind": "ollama",
+         "base_url": "http://localhost:11434", "model": "qwen2.5",
+         "cli_binary": "opencode", "egress": "local-only",
+         "section": "models"},
+        {"name": "missing-dir", "kind": "cli", "cli_binary": "opencode",
+         "cli_binary_dirs": str(tmp_path / "does-not-exist"),
+         "egress": "local-only", "section": "models"},
+    ):
+        status, _ = fetch_form_auth(server, "/settings/models/add", bad_form)
+        assert status == 400
+    assert gw_path.read_bytes() == before_bytes
+
+    # JSON API also accepts list-shaped cli_binary_dirs for CLI models.
+    status, api_body = fetch_auth(
+        server, "/api/gateway/providers", method="POST",
+        data={"name": "cli-gpt", "kind": "cli", "cli_binary": "gpt",
+              "cli_binary_dirs": [str(bin_dir)], "egress": "local-only"})
+    assert status == 200
+    payload = json.loads(api_body)
+    assert payload["ok"] is True
+    assert payload["provider"]["cli_binary"] == "gpt"
+    assert payload["provider"]["cli_binary_dirs"] == [str(bin_dir)]
+
+
+def test_ui_polish_chat_model_override_and_cloud_online_guard(
+        server, tmp_path, monkeypatch):
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    bin_dir = tmp_path / "cli-bin"
+    bin_dir.mkdir()
+    gw_path.write_text(json.dumps({
+        "providers": [
+            {
+                "name": "my-cloud-cli", "kind": "cli",
+                "cli_binary": "opencode", "cli_binary_dirs": [str(bin_dir)],
+                "cli_argv_template": ["run"], "cli_prompt_via": "stdin",
+                "egress": "cloud-backed",
+            },
+            {
+                "name": "my-local-cli", "kind": "cli",
+                "cli_binary": "opencode", "cli_binary_dirs": [str(bin_dir)],
+                "cli_argv_template": ["run"], "cli_prompt_via": "stdin",
+                "egress": "local-only",
+            },
+        ],
+    }), encoding="utf-8")
+
+    backend = server["server"].RequestHandlerClass.backend
+    seen = []
+
+    def fake_daemon(op, timeout=3.0, **fields):
+        seen.append((op, fields))
+        if op == "status":
+            return {"ok": True, "allowed_roots": [os.getcwd()]}
+        if op == "orchestrator_run_async":
+            return {"ok": True, "run_id": "run-model-override"}
+        return None
+
+    monkeypatch.setattr(backend, "_daemon_request", fake_daemon)
+
+    # Cloud-backed model picked while ask_before_online=True -> 403 clear refusal.
+    status, body = fetch_form_auth(
+        server, "/chat",
+        {"message": "hello", "workspace": os.getcwd(),
+         "model": "my-cloud-cli", "mode": "ask"},
+        headers={"Accept": "text/html"})
+    assert status == 403
+    assert "cloud-backed" in body
+    assert "Ask before sending task content online" in body
+    assert not [op for op, _ in seen if op == "orchestrator_run_async"]
+
+    # Local-only model picked -> forwards architect=model, workers=[model].
+    status, _, location = _post_form_no_redirect(
+        server, "/chat",
+        {"message": "hello local", "workspace": os.getcwd(),
+         "model": "my-local-cli", "mode": "ask"},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert location == "/?run=run-model-override#turn-run-model-override"
+    run_calls = [f for op, f in seen if op == "orchestrator_run_async"]
+    assert len(run_calls) == 1
+    assert run_calls[0]["architect"] == "my-local-cli"
+    assert run_calls[0]["workers"] == ["my-local-cli"]
+
+
+def test_ui_polish_benchmark_targets_requested_provider_and_surfaces_errors(
+        server, monkeypatch):
+    from core.model_gateway import ProviderConfig
+
+    backend = server["server"].RequestHandlerClass.backend
+    calls = []
+
+    class FakeBenchGW:
+        def __init__(self, configs=None, state_dir=None, **kwargs):
+            if configs is None:
+                self.configs = [
+                    ProviderConfig("first-bad", "ollama", "http://localhost:11434", "m"),
+                    ProviderConfig("second-target", "cloud", "https://api.example.invalid/v1", "m"),
+                ]
+            else:
+                self.configs = list(configs)
+            self._roles = {}
+            self._failures = {}
+
+        def set_role_provider(self, role, name):
+            self._roles[role] = name
+
+        def complete(self, role, prompt, sensitivity):
+            calls.append((
+                [c.name for c in self.configs],
+                self._roles.get(role),
+                prompt,
+            ))
+            # Simulate prompt 1 returning BLUE, rest raising boom via error field
+            if "BLUE" in prompt:
+                return {"text": "BLUE", "provider": "second-target",
+                        "error": None, "needs_approval": False}
+            return {"text": None, "provider": None,
+                    "error": "boom error", "needs_approval": False}
+
+    monkeypatch.setattr("core.model_gateway.Gateway", FakeBenchGW)
+    out = backend.benchmark("second-target")
+    report = json.loads(out["report"])
+    assert report["provider"] == "second-target"
+    assert calls[0][0] == ["second-target"]
+    assert calls[0][1] == "second-target"
+    by_name = {r["name"]: r for r in report["results"]}
+    assert by_name["instruction_following"]["passed"] is True
+    assert "boom error" in by_name["structured_json"]["detail"]
+
+
+def test_ui_polish_live_chat_outputs_and_run_verdict_passed_pill(
+        server, monkeypatch):
+    backend = server["server"].RequestHandlerClass.backend
+    live_run = {
+        "run_id": "live-reply-1",
+        "task": "Hello there",
+        "mode": "ask",
+        "sensitivity": "public",
+        "status": "done",
+        "started_at": "2026-11-30T17:30:00Z",
+        "summary": {
+            "ok": True,
+            "run_id": "live-reply-1",
+            "mode": "ask",
+            "sensitivity": "public",
+            "done": ["Respond to greeting"],
+            "integrated": [],
+            "subtasks": [{
+                "title": "Respond to greeting",
+                "worker": "Opencode",
+                "status": "done",
+                "verdict": {
+                    "passed": True,
+                    "method": "shape",
+                    "evidence": "shape ok",
+                },
+            }],
+        },
+        "outputs": [{
+            "title": "Respond to greeting",
+            "worker": "Opencode",
+            "text": "Hello! Ready to help.",
+        }],
+    }
+
+    def fake_daemon(op, timeout=3.0, **fields):
+        if op == "status":
+            return {"ok": True, "allowed_roots": [os.getcwd()]}
+        if op == "orchestrator_status":
+            if fields.get("run_id") == "live-reply-1":
+                return {"ok": True, "run": live_run}
+            if "run_id" not in fields:
+                return {"ok": True, "runs": [live_run]}
+        return None
+
+    monkeypatch.setattr(backend, "_daemon_request", fake_daemon)
+
+    status, run_body = fetch_auth(server, "/runs/live-reply-1")
+    assert status == 200
+    assert "Response" in run_body
+    assert "Hello! Ready to help." in run_body
+    assert "Live reply (RAM only)" in run_body
+    assert "Verified steps: 1" in run_body
+    assert ">verified<" in run_body
+    assert ">verify failed<" not in run_body
+    assert "<script" not in run_body.lower() and "cdn" not in run_body.lower()
+
+    status, home_body = fetch_auth(server, "/")
+    assert status == 200
+    assert "Hello! Ready to help." in home_body
+    assert ">verified<" in home_body
+
+    # Historical Memory-only run (no RAM outputs) shows the R-026 note cleanly.
+    Memory(server["state_dir"]).store("orchestrator:run:archived-done", {
+        "run_id": "archived-done",
+        "task": "Old hello",
+        "mode": "ask",
+        "sensitivity": "public",
+        "ts": "2026-11-30T10:00:00Z",
+        "summary": {
+            "ok": True, "done": ["Greet"], "integrated": [],
+            "subtasks": [{"title": "Greet", "worker": "Opencode", "status": "done"}],
+        },
+    })
+    status, arch_body = fetch_auth(server, "/runs/archived-done")
+    assert status == 200
+    assert "never saved to disk" in arch_body
+
+
+def test_ui_polish_inline_chat_stay_on_home_and_auto_refresh(
+        server, monkeypatch):
+    backend = server["server"].RequestHandlerClass.backend
+    state = {"done": False}
+    running_run = {
+        "run_id": "inline-1",
+        "task": "Say hello inline",
+        "mode": "ask",
+        "sensitivity": "public",
+        "status": "running",
+        "started_at": "2026-11-30T18:10:00Z",
+    }
+    finished_run = {
+        **running_run,
+        "status": "done",
+        "summary": {
+            "ok": True,
+            "run_id": "inline-1",
+            "mode": "ask",
+            "sensitivity": "public",
+            "done": ["Respond"],
+            "integrated": [],
+            "subtasks": [{
+                "title": "Respond",
+                "worker": "Opencode",
+                "status": "done",
+                "verdict": {"passed": True, "method": "shape", "evidence": "shape ok"},
+            }],
+        },
+        "outputs": [{
+            "title": "Respond",
+            "worker": "Opencode",
+            "text": "Hello right inside the main chat!",
+        }],
+    }
+    seen_stop = []
+
+    def fake_daemon(op, timeout=3.0, **fields):
+        if op == "status":
+            return {"ok": True, "allowed_roots": [os.getcwd()]}
+        if op == "orchestrator_status":
+            cur = finished_run if state["done"] else running_run
+            if fields.get("run_id") == "inline-1":
+                return {"ok": True, "run": cur}
+            if "run_id" not in fields:
+                return {"ok": True, "runs": [cur]}
+        if op == "orchestrator_stop":
+            seen_stop.append(fields.get("run_id"))
+            return {"ok": True, "stopped": [fields.get("run_id") or "all"]}
+        return None
+
+    monkeypatch.setattr(backend, "_daemon_request", fake_daemon)
+
+    # While running: stays on /?run=inline-1, shows Thinking + refresh + inline Stop + composer.
+    status, body_running = fetch_auth(server, "/?run=inline-1")
+    assert status == 200
+    assert 'http-equiv="refresh"' in body_running
+    assert 'id="turn-inline-1"' in body_running
+    assert "Thinking" in body_running
+    assert 'action="/api/runs/inline-1/stop"' in body_running
+    assert 'action="/chat"' in body_running
+    assert 'href="/?run=inline-1#turn-inline-1"' in body_running
+    assert "<script" not in body_running.lower() and "cdn" not in body_running.lower()
+
+    # Inline Stop with next returns cleanly back to /?run=inline-1#turn-inline-1.
+    status, _, stop_loc = _post_form_no_redirect(
+        server, "/api/runs/inline-1/stop",
+        {"next": "/?run=inline-1#turn-inline-1"},
+        headers={"Accept": "text/html"})
+    assert status == 303
+    assert stop_loc == "/?run=inline-1#turn-inline-1"
+    assert seen_stop == ["inline-1"]
+
+    # Once finished: stops auto-refresh and shows AI response inline in the same chat UI.
+    state["done"] = True
+    status, body_done = fetch_auth(server, "/?run=inline-1")
+    assert status == 200
+    assert 'http-equiv="refresh"' not in body_done
+    assert "Hello right inside the main chat!" in body_done
+    assert 'action="/chat"' in body_done
+    assert "<script" not in body_done.lower() and "cdn" not in body_done.lower()
+
+
+def test_ui_polish_models_split_api_and_cli_forms(
+        server, tmp_path, monkeypatch):
+    _install_settings_fakes(server, monkeypatch)
+    gw_path = _gateway_tmp(monkeypatch, tmp_path)
+    status, page = fetch_auth(server, "/settings?section=models")
+    assert status == 200
+    assert "Add a Local or Cloud API model" in page
+    assert "Add a CLI Agent" in page
+    assert '<input type="hidden" name="kind" value="cli">' in page
+    assert page.count('autocomplete="off"') >= 2
+    assert "<script" not in page.lower() and "cdn" not in page.lower()
+
+    # Local Ollama submission stays isolated from CLI fields.
+    status, body = fetch_form_auth(
+        server, "/settings/models/add",
+        {"name": "ollama-qwen", "kind": "ollama",
+         "base_url": "http://localhost:11434", "model": "qwen2.5:0.5b",
+         "egress": "local-only", "section": "models"})
+    assert status == 200
+    assert json.loads(body)["ok"] is True
+    entries = json.loads(gw_path.read_text(encoding="utf-8"))["providers"]
+    assert entries[0]["name"] == "ollama-qwen"
+    assert entries[0]["kind"] == "ollama"
+
+
+
+
+
+
+

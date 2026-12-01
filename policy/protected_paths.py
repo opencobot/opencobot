@@ -97,6 +97,18 @@ def protected_roots(state_dir: str | Path) -> list[Path]:
         roots.append(
             Path(startup) / "Microsoft" / "Windows" / "Start Menu"
             / "Programs" / "Startup")
+    # Windows PowerShell profile / module locations and DPAPI/Credential stores.
+    roots.append(home / "Documents" / "WindowsPowerShell")
+    roots.append(home / "Documents" / "PowerShell")
+    for var in ("APPDATA", "LOCALAPPDATA"):
+        base = os.environ.get(var)
+        if base:
+            for rel in (
+                ("Microsoft", "Credentials"),
+                ("Microsoft", "Protect"),
+                ("Microsoft", "Vault"),
+            ):
+                roots.append(Path(base).joinpath(*rel))
     return roots
 
 

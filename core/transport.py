@@ -242,12 +242,12 @@ class NamedPipeTransport:
     """
 
     # How many times connect() tries to open the pipe before giving
-    # up, and how long it waits between attempts. The inter-instance
-    # gap is microseconds (one thread spawn + one CreateNamedPipeW),
-    # so 5 attempts over ~80 ms is generous; a genuinely-down daemon
-    # costs at most (_CONNECT_ATTEMPTS - 1) * _CONNECT_RETRY_DELAY_SECONDS
-    # of added latency before the usual "cannot connect" error.
-    _CONNECT_ATTEMPTS = 5
+    # up, and how long it waits between attempts. When two UI/daemon
+    # calls land concurrently on Windows while NamedPipeListener is
+    # recycling a handle (50 ms ERROR_PIPE_BUSY backoff), 25 attempts
+    # (~480 ms total) prevents transient pipe drops without adding latency
+    # when the pipe is ready immediately.
+    _CONNECT_ATTEMPTS = 25
     _CONNECT_RETRY_DELAY_SECONDS = 0.02
 
     def __init__(
@@ -1006,12 +1006,32 @@ class NamedPipeListener:
             ) from exc
         print(f"listening on named pipe {self.pipe_path}",
               file=sys.stderr, flush=True)
+        accepted_any = False
         while stop is None or not stop.is_set():
             try:
                 handle = api.create_pipe(self.pipe_path, sa)
-            except TransportNotAvailableError:
+            except TransportNotAvailableError as exc:
+                # Only retry transient ERROR_PIPE_BUSY (231) once the listener
+                # is already up and serving concurrent connections; startup
+                # failures still raise immediately.
+                if accepted_any and "231" in str(exc):
+                    if stop is not None:
+                        stop.wait(0.05)
+                    else:
+                        time.sleep(0.05)
+                    continue
                 raise
             except Exception as exc:
+                if accepted_any and (
+                    getattr(exc, "winerror", None) == 231
+                    or "231" in str(exc)
+                    or "no free instance" in str(exc).lower()
+                ):
+                    if stop is not None:
+                        stop.wait(0.05)
+                    else:
+                        time.sleep(0.05)
+                    continue
                 raise TransportNotAvailableError(
                     "named-pipe server: cannot create the pipe "
                     f"({exc}); refusing to serve"
@@ -1032,6 +1052,7 @@ class NamedPipeListener:
                 # this instance, so the listener closes it itself.
                 api.close(handle)
                 break
+            accepted_any = True
             # Hand this instance to a worker and go back to
             # listening on a fresh instance. The worker owns the
             # handle from here: it disconnects and closes it when

@@ -115,25 +115,31 @@ def _publish_config(data: dict, target: Path) -> None:
             dir=str(target.parent), prefix=".gateway.json.", suffix=".tmp"
         )
         tmp_path = Path(tmp_name)
+        fh_owned = False
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh_owned = True
                 fh.write(json.dumps(data, indent=2))
                 fh.write("\n")
             os.chmod(tmp_path, 0o600)
         except BaseException:
-            # Close fd on the error path (fdopen above owns it on success).
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if not fh_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
         # Validate BEFORE publishing: both loaders must accept the
         # exact bytes that are about to go live.
         load_gateway_configs(str(tmp_path))
         load_orchestrator_config(str(tmp_path))
-        # Publish atomically, keeping the previous file as .bak.
+        # Publish atomically, keeping the previous file as .bak (0600).
         if target.is_file():
             shutil.copyfile(target, bak_path)
+            try:
+                os.chmod(bak_path, 0o600)
+            except OSError:
+                pass
         try:
             os.replace(tmp_path, target)
             tmp_path = None  # moved: no temp file left to clean up.
@@ -237,9 +243,21 @@ def write_provider_entry(entry: dict, path: str | Path | None = None) -> dict:
                 "(keys live in <state-dir>/secrets/, never in "
                 "gateway.json -- use 'api_key_env' to name the env var)"
             )
-    for field in ("kind", "base_url", "model", "api_key_env"):
+    for field in (
+        "kind", "base_url", "model", "api_key_env",
+        "cli_binary", "cli_prompt_via", "cli_output", "cli_output_field",
+    ):
         if field in entry and not isinstance(entry[field], str):
             raise ValueError(f"provider entry {field!r} must be a string")
+    for list_field in ("cli_argv_template", "cli_binary_dirs"):
+        if list_field in entry:
+            vals = entry[list_field]
+            if not isinstance(vals, list) or not all(
+                isinstance(item, str) and item.strip() for item in vals
+            ):
+                raise ValueError(
+                    f"provider entry {list_field!r} must be a list of non-empty strings"
+                )
     if "egress" in entry and entry["egress"] not in (
         "local-only",
         "cloud-backed",

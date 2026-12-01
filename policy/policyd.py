@@ -78,18 +78,30 @@ def handle_request(
     """Dispatch one request dict and return the reply dict."""
     if not isinstance(request, dict):
         return {"ok": False, "error": "request must be a JSON object"}
-    if request.get("auth") != auth_token:
+    req_auth = request.get("auth")
+    if (
+        not isinstance(auth_token, str)
+        or not auth_token
+        or not isinstance(req_auth, str)
+        or not secrets.compare_digest(req_auth, auth_token)
+    ):
         return {"ok": False, "error": "auth failed", "code": "auth_failed"}
 
     op = request.get("op")
     try:
         if op == "check":
             token_data = request.get("token")
-            token = (
-                CapabilityToken.from_dict(token_data)
-                if isinstance(token_data, dict)
-                else None
-            )
+            if isinstance(token_data, dict):
+                try:
+                    token = CapabilityToken.from_dict(token_data)
+                except (KeyError, TypeError, ValueError) as exc:
+                    return {
+                        "ok": False,
+                        "error": f"invalid capability token: {exc}",
+                        "code": "invalid_token",
+                    }
+            else:
+                token = None
             tool_name = str(request.get("tool_name", ""))
             args = request.get("args") or {}
             # The caller normally supplies "network_call", but policyd

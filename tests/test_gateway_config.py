@@ -412,3 +412,30 @@ def test_new_name_without_kind_rejected_by_loaders(cfg_path):
         write_provider_entry({"name": "typo-provider"}, path=cfg_path)
     assert cfg_path.read_bytes() == before
     assert not (cfg_path.parent / "gateway.json.bak").exists()
+
+
+def test_cli_provider_entry_validates_list_fields_and_dirs(cfg_path, tmp_path):
+    _write(cfg_path, json.dumps({"providers": []}))
+    before = cfg_path.read_bytes()
+    for bad in (
+        {"name": "c", "kind": "cli", "cli_binary": "opencode",
+         "cli_binary_dirs": "/not/a/list"},
+        {"name": "c", "kind": "cli", "cli_binary": "opencode",
+         "cli_argv_template": ["run", 123]},
+        {"name": "c", "kind": "cli", "cli_binary": "opencode",
+         "cli_binary_dirs": [str(tmp_path / "missing-dir")]},
+    ):
+        with pytest.raises(ValueError):
+            write_provider_entry(bad, path=cfg_path)
+        assert cfg_path.read_bytes() == before
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    result = write_provider_entry(
+        {"name": "c-ok", "kind": "cli", "cli_binary": "opencode",
+         "cli_argv_template": ["run", "{prompt}"],
+         "cli_binary_dirs": [str(bin_dir)], "egress": "local-only"},
+        path=cfg_path)
+    assert result["kind"] == "cli"
+    assert result["cli_binary"] == "opencode"
+    assert result["cli_binary_dirs"] == [str(bin_dir)]
+

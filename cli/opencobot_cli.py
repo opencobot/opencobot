@@ -426,7 +426,9 @@ def cmd_daemon_start(args):
         time.sleep(0.1)
     if not ready:
         # The process is alive but never answered within the
-        # deadline: do not claim success for a deaf daemon.
+        # deadline: terminate the stuck child instead of orphaning it.
+        if _pid_alive(proc.pid):
+            _terminate_pid(proc.pid)
         _err(f"daemon did not become ready within 5s (see {log_path})")
         pid_path.unlink(missing_ok=True)
         return 1
@@ -1025,15 +1027,23 @@ def cmd_ui_start(args):
     finally:
         log_fh.close()
     pid_path.write_text(str(proc.pid), encoding="utf-8")
+    ready = False
     deadline = time.time() + 5.0
     while time.time() < deadline:
         if _ui_port_open(port):
+            ready = True
             break
         if proc.poll() is not None:
             _err(f"web UI exited immediately (see {log_path})")
             pid_path.unlink(missing_ok=True)
             return 1
         time.sleep(0.1)
+    if not ready:
+        if _pid_alive(proc.pid):
+            _terminate_pid(proc.pid)
+        _err(f"web UI did not open port {port} within 5s (see {log_path})")
+        pid_path.unlink(missing_ok=True)
+        return 1
     payload = {"running": True, "pid": proc.pid,
                "url": f"http://127.0.0.1:{port}/"}
     lines = [f"web UI started (pid {proc.pid}) at http://127.0.0.1:{port}/",
@@ -1126,14 +1136,28 @@ def cmd_doctor(args):
         except OSError as exc:
             checks.append((label, "FAIL", f"cannot stat: {exc}", True))
             continue
+        if sys.platform == "win32":
+            checks.append((
+                label,
+                "INFO",
+                f"{oct(mode)} (Windows uses NTFS DACLs rather than POSIX {oct(want)} bits)",
+                False,
+            ))
+            continue
         if mode == want:
             checks.append((label, "PASS", f"{oct(mode)}", True))
         else:
             try:
                 os.chmod(path, want)
-                checks.append((label, "PASS",
-                               f"was {oct(mode)}, tightened to {oct(want)}",
-                               True))
+                new_mode = _stat.S_IMODE(path.stat().st_mode)
+                if new_mode == want:
+                    checks.append((label, "PASS",
+                                   f"was {oct(mode)}, tightened to {oct(want)}",
+                                   True))
+                else:
+                    checks.append((label, "FAIL",
+                                   f"{oct(new_mode)} after chmod (want {oct(want)})",
+                                   True))
             except OSError as exc:
                 checks.append((label, "FAIL",
                                f"{oct(mode)} (want {oct(want)}): {exc}", True))

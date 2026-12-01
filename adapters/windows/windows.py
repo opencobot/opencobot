@@ -99,6 +99,7 @@ _BLOCKED_WITH_ARGS = {
 
 _POWERSHELL_EXE = "powershell.exe"
 _WINDOWS_LIST_COMMAND = (
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
     "Get-Process | Where-Object {$_.MainWindowTitle} | "
     "Select-Object Id, ProcessName, MainWindowTitle | "
     "ConvertTo-Csv -NoTypeInformation"
@@ -112,7 +113,8 @@ _WINDOWS_LIST_COMMAND = (
 def _run(argv: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
     """Run an argv array. No shell, ever. Patchable seam for tests."""
     return subprocess.run(
-        argv, capture_output=True, text=True, timeout=timeout, shell=False,
+        argv, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout, shell=False,
     )
 
 
@@ -341,6 +343,33 @@ def list_processes(name_filter: str | None = None,
     return processes
 
 
+def process_info(pid: int, runner=None) -> dict | None:
+    """Inspect a single live Windows PID via ``tasklist /FI PID eq <pid>``.
+
+    Returns None when no matching process is running.
+    """
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    run = runner if runner is not None else _run
+    result = run(
+        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+        timeout=15,
+    )
+    for proc in parse_tasklist_csv(result.stdout or ""):
+        if proc["pid"] == pid:
+            mem_kb = proc.get("memory_kb")
+            rss = mem_kb * 1024 if isinstance(mem_kb, int) else None
+            return {
+                "pid": pid,
+                "name": proc["name"],
+                "state": "running",
+                "ppid": None,
+                "cmdline": proc["name"],
+                "rss_bytes": rss,
+            }
+    return None
+
+
 # ---------------------------------------------------------------------------
 # System info
 # ---------------------------------------------------------------------------
@@ -357,19 +386,69 @@ def _parse_wmic_value_output(text: str) -> dict[str, str]:
     return out
 
 
+def _live_windows_system_facts() -> tuple[int | None, int | None, str | None, str | None, str | None]:
+    """Read live RAM and OS edition without wmic (removed in Windows 11 24H2+)."""
+    import ctypes
+    import winreg
+
+    mem_total: int | None = None
+    mem_avail: int | None = None
+    edition: str | None = None
+    version: str | None = None
+    build: str | None = None
+
+    class _MemStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    try:
+        stat = _MemStatusEx()
+        stat.dwLength = ctypes.sizeof(_MemStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            mem_total = int(stat.ullTotalPhys)
+            mem_avail = int(stat.ullAvailPhys)
+    except (AttributeError, OSError):
+        pass
+    try:
+        key_path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+            pname, _ = winreg.QueryValueEx(key, "ProductName")
+            if isinstance(pname, str) and pname.strip():
+                edition = pname.strip()
+            cb, _ = winreg.QueryValueEx(key, "CurrentBuild")
+            if isinstance(cb, str) and cb.strip():
+                build = cb.strip()
+                try:
+                    if int(build) >= 22000 and edition and "Windows 10" in edition:
+                        edition = edition.replace("Windows 10", "Windows 11")
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return mem_total, mem_avail, edition, version, build
+
+
 def system_info(workdir=None, runner=None) -> dict:
     """Host facts: Windows version/edition/build, machine, CPUs, RAM.
 
     Uses :mod:`platform` (plus ``sys.getwindowsversion`` when on Windows)
-    and parses ``wmic`` output where needed. Every external call is
-    guarded: a missing ``wmic`` or a failed query yields ``None`` for
-    that field instead of crashing. Keys mirror the Linux adapter where
-    possible, plus ``windows_version``, ``windows_build`` and
-    ``windows_edition``.
+    and parses ``wmic`` output where needed, falling back on live Windows
+    hosts (when ``runner is None``) to ``GlobalMemoryStatusEx`` + registry
+    metadata so Windows 11 24H2+ without ``wmic`` still reports RAM and
+    OS edition. Every external call is guarded.
     """
     run = runner if runner is not None else _run
     windows_version = windows_build = windows_edition = None
-    mem_total = None
+    mem_total = mem_avail = None
     if _is_windows_host():
         try:
             ver = sys.getwindowsversion()  # type: ignore[attr-defined]
@@ -377,7 +456,7 @@ def system_info(workdir=None, runner=None) -> dict:
             windows_build = str(ver.build)
         except (AttributeError, OSError):
             pass
-    # wmic is the fallback / primary source for edition + RAM; guarded.
+    # wmic is tried first (testable seam via `runner`).
     try:
         result = run(["wmic", "os", "get",
                       "Caption,Version,BuildNumber", "/value"], timeout=15)
@@ -398,6 +477,15 @@ def system_info(workdir=None, runner=None) -> dict:
                 mem_total = int(raw)
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
+    if runner is None and _is_windows_host() and (
+        mem_total is None or windows_edition is None
+    ):
+        live_tot, live_av, live_ed, live_ver, live_bld = _live_windows_system_facts()
+        mem_total = mem_total if mem_total is not None else live_tot
+        mem_avail = live_av
+        windows_edition = windows_edition or live_ed
+        windows_version = windows_version or live_ver
+        windows_build = windows_build or live_bld
     disk = None
     if workdir is not None:
         try:
@@ -413,7 +501,7 @@ def system_info(workdir=None, runner=None) -> dict:
         "python_version": sys.version.split()[0],
         "cpu_count": os.cpu_count(),
         "memory_total_bytes": mem_total,
-        "memory_available_bytes": None,
+        "memory_available_bytes": mem_avail,
         "load_average": None,
         "disk": disk,
         "windows_version": windows_version,
@@ -516,6 +604,19 @@ def run_powershell(argv: list[str], timeout: int = 30,
     if not argv or not all(isinstance(a, str) and a for a in argv):
         raise ValueError("argv must be a non-empty list of non-empty strings")
     _check_blocked(argv)
+    # PowerShell 5.1 aliases `curl` / `wget` to Invoke-WebRequest, breaking CLI
+    # flags like `curl --version`. When running live on Windows with a bare
+    # command name, prefer the real executable if installed on PATH.
+    if (
+        runner is None
+        and _is_windows_host()
+        and "\\" not in argv[0]
+        and "/" not in argv[0]
+        and argv[0].lower() in ("curl", "wget")
+    ):
+        exe = shutil.which(f"{argv[0]}.exe")
+        if exe:
+            argv = [exe, *argv[1:]]
     command = "& " + " ".join(_quote_powershell_arg(a) for a in argv)
     full_argv = [_POWERSHELL_EXE, "-NoProfile", "-NonInteractive",
                  "-Command", command]

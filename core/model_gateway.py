@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -406,7 +407,7 @@ def load_gateway_configs(path: str | None = None) -> list[ProviderConfig]:
                 base_url=entry.get("base_url", ""),
                 model=entry.get("model", ""),
                 api_key_env=entry.get("api_key_env"),
-                timeout=entry.get("timeout", 30),
+                timeout=entry.get("timeout", 90 if entry["kind"] == "cli" else 30),
                 # "egress" applies to every kind, not just "cli": it
                 # used to be silently dropped here, so a cloud-backed
                 # openai-compatible provider defined in the file came
@@ -485,13 +486,36 @@ class Gateway:
         else:
             self.usage_store = None
         # Per-role provider assignment (config-overridable division).
+        self._lock = threading.RLock()
         self._role_providers: dict[str, str] = {}
         for role, name in (role_providers or {}).items():
             self.set_role_provider(role, name)
         # Circuit breaker: provider name -> monotonic time of last failure.
         self._failures: dict[str, float] = {}
+        # Last failure detail per provider (e.g. CLI/model limit reached).
+        self._last_errors: dict[str, str] = {}
         # Consecutive JSON/schema failures per role (escalate at 2).
         self._schema_failures: dict[str, int] = {}
+
+    def reload_configs(self, path: str | None = None) -> list[ProviderConfig]:
+        """Refresh provider configs from gateway.json and drop stale cooldowns."""
+        new_configs = load_gateway_configs(path)
+        with self._lock:
+            old_by_name = {c.name: c for c in self.configs}
+            for cfg in new_configs:
+                prev = old_by_name.get(cfg.name)
+                if prev is None or prev != cfg:
+                    self._failures.pop(cfg.name, None)
+                    self._last_errors.pop(cfg.name, None)
+            new_names = {cfg.name for cfg in new_configs}
+            for name in list(self._failures):
+                if name not in new_names:
+                    self._failures.pop(name, None)
+            for name in list(self._last_errors):
+                if name not in new_names:
+                    self._last_errors.pop(name, None)
+            self.configs = new_configs
+            return list(self.configs)
 
     # -- roles -----------------------------------------------------------
 
@@ -505,18 +529,20 @@ class Gateway:
     def set_role_provider(self, role: str, name: str) -> None:
         """Assign ``role`` to provider ``name`` (HTTP or CLI)."""
         role = self._normalize_role(role)
-        if not any(c.name == name for c in self.configs):
-            raise ValueError(f"unknown provider: {name!r}")
-        self._role_providers[role] = name
+        with self._lock:
+            if not any(c.name == name for c in self.configs):
+                raise ValueError(f"unknown provider: {name!r}")
+            self._role_providers[role] = name
 
     def role_provider(self, role: str) -> str | None:
         """Provider name assigned to ``role``, or the default (first in
         the role's local-first chain) when nothing was assigned."""
         role = self._normalize_role(role)
-        if role in self._role_providers:
-            return self._role_providers[role]
-        chain = self.fallback_chain(role, "public")
-        return chain[0].name if chain else None
+        with self._lock:
+            if role in self._role_providers:
+                return self._role_providers[role]
+            chain = self.fallback_chain(role, "public")
+            return chain[0].name if chain else None
 
     def role_info(self, role: str) -> dict[str, Any]:
         """The documented default division for ``role`` plus its current
@@ -529,16 +555,20 @@ class Gateway:
 
     # -- circuit breaker ---------------------------------------------------
 
-    def mark_failure(self, name: str) -> None:
+    def mark_failure(self, name: str, error: str | None = None) -> None:
         """Record a failure for ``name``; it is skipped for 60s."""
-        self._failures[name] = time.monotonic()
+        with self._lock:
+            self._failures[name] = time.monotonic()
+            if error:
+                self._last_errors[name] = str(error)[:240]
 
     def is_available(self, name: str) -> bool:
         """False while ``name`` is inside its 60s post-failure cooldown."""
-        failed_at = self._failures.get(name)
-        if failed_at is None:
-            return True
-        return (time.monotonic() - failed_at) >= _CIRCUIT_BREAKER_COOLDOWN_SECONDS
+        with self._lock:
+            failed_at = self._failures.get(name)
+            if failed_at is None:
+                return True
+            return (time.monotonic() - failed_at) >= _CIRCUIT_BREAKER_COOLDOWN_SECONDS
 
     # -- schema-failure escalation trigger ---------------------------------
 
@@ -546,12 +576,14 @@ class Gateway:
         """Record one JSON/schema failure for ``role``; returns the new
         consecutive count. Escalation is triggered at 2 (SPEC.md 8.4)."""
         role = self._normalize_role(role)
-        count = self._schema_failures.get(role, 0) + 1
-        self._schema_failures[role] = count
-        return count
+        with self._lock:
+            count = self._schema_failures.get(role, 0) + 1
+            self._schema_failures[role] = count
+            return count
 
     def schema_failure_count(self, role: str) -> int:
-        return self._schema_failures.get(self._normalize_role(role), 0)
+        with self._lock:
+            return self._schema_failures.get(self._normalize_role(role), 0)
 
     def should_escalate(self, role: str) -> bool:
         """True once ``role`` has failed schema/JSON twice in a row."""
@@ -561,7 +593,8 @@ class Gateway:
 
     def note_success(self, role: str) -> None:
         """Reset ``role``'s consecutive schema-failure count after a good call."""
-        self._schema_failures.pop(self._normalize_role(role), None)
+        with self._lock:
+            self._schema_failures.pop(self._normalize_role(role), None)
 
     # -- routing ---------------------------------------------------------
 
@@ -572,7 +605,9 @@ class Gateway:
             return config.is_local_only
         return True
 
-    def fallback_chain(self, role: str, sensitivity: str) -> list[ProviderConfig]:
+    def fallback_chain(
+        self, role: str, sensitivity: str, *, provider: str | None = None
+    ) -> list[ProviderConfig]:
         """Role-assigned provider first, then other local-only providers,
         then cloud-backed ones -- never cloud for secret data.
 
@@ -580,10 +615,11 @@ class Gateway:
         value other than "public"/"personal" is treated as secret
         (fail closed).
         """
-        eligible = [c for c in self.configs if self._is_eligible(c, sensitivity)]
-        assigned = None
-        if isinstance(role, str):
-            assigned = self._role_providers.get(role.upper())
+        with self._lock:
+            eligible = [c for c in self.configs if self._is_eligible(c, sensitivity)]
+            assigned = provider
+            if assigned is None and isinstance(role, str):
+                assigned = self._role_providers.get(role.upper())
         ordered: list[ProviderConfig] = []
         if assigned:
             for c in eligible:
@@ -647,13 +683,14 @@ class Gateway:
 
     def record_usage(self, name: str, units: int = 1) -> None:
         """Record ``units`` of usage for ``name`` (daily + monthly)."""
-        today = date.today()
-        key = (name, today.isoformat())
-        self._counts[key] = self._counts.get(key, 0) + units
-        month_key = (name, today.strftime("%Y-%m"))
-        self._counts_monthly[month_key] = self._counts_monthly.get(month_key, 0) + units
-        if self.usage_store is not None:
-            self.usage_store.record(name, units)
+        with self._lock:
+            today = date.today()
+            key = (name, today.isoformat())
+            self._counts[key] = self._counts.get(key, 0) + units
+            month_key = (name, today.strftime("%Y-%m"))
+            self._counts_monthly[month_key] = self._counts_monthly.get(month_key, 0) + units
+            if self.usage_store is not None:
+                self.usage_store.record(name, units)
 
     def _budget_exceeded(self, provider_name: str) -> bool:
         return not self.check_budget(provider_name)
@@ -684,7 +721,8 @@ class Gateway:
         path = "/api/tags" if config.kind == "ollama" else "/models"
         url = config.base_url.rstrip("/") + path
         try:
-            req = urllib.request.Request(url, method="GET")
+            headers = self._headers(config)
+            req = urllib.request.Request(url, headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return 200 <= resp.status < 300
         except Exception:
@@ -700,19 +738,42 @@ class Gateway:
             from .cli_providers import run_cli_provider
 
             return run_cli_provider(config, prompt, timeout=config.timeout)
+        from .cli_providers import format_limit_reached, is_limit_reached_text, redact_secrets
+
         messages = [{"role": "user", "content": prompt}]
         url, payload = self._payload(config, messages)
         headers = self._headers(config)
-        if self._transport is not None:
-            raw = self._call_transport(config, url, payload, headers)
-        else:
-            raw = self._call_http(config, url, payload, headers)
+        try:
+            if self._transport is not None:
+                raw = self._call_transport(config, url, payload, headers)
+            else:
+                raw = self._call_http(config, url, payload, headers)
+        except urllib.error.HTTPError as exc:
+            body_detail = ""
+            try:
+                body_detail = exc.read(512).decode("utf-8", "replace").strip()
+            except Exception:
+                body_detail = str(getattr(exc, "reason", "") or "")
+            if exc.code == 429 or is_limit_reached_text(body_detail):
+                raise RuntimeError(
+                    format_limit_reached(
+                        config.name, config.model,
+                        detail=f"HTTP {exc.code} {body_detail}",
+                    )
+                ) from exc
+            detail = f"HTTP {exc.code}: {redact_secrets(body_detail)[:180]}" if body_detail else f"HTTP {exc.code}"
+            raise RuntimeError(detail) from exc
         if isinstance(raw, dict) and raw.get("ok") is False:
             # _call_http reports transport/HTTP failures as an error
             # dict instead of raising; surface its message (e.g. the
             # model name in a 404) instead of the generic
             # "unexpected response" below.
-            raise RuntimeError(raw.get("error") or "model error")
+            err_text = str(raw.get("error") or "model error")
+            if is_limit_reached_text(err_text):
+                raise RuntimeError(
+                    format_limit_reached(config.name, config.model, detail=err_text)
+                )
+            raise RuntimeError(err_text)
         text = _extract_text(raw)
         if text is None:
             raise RuntimeError("model error: unexpected response")
@@ -748,6 +809,7 @@ class Gateway:
         *,
         preapproved: bool = False,
         complexity: str = "normal",
+        provider: str | None = None,
     ) -> dict:
         """Complete ``prompt`` with the provider assigned to ``role``.
 
@@ -769,10 +831,11 @@ class Gateway:
         ValueError, like ``route``/``chat``.
         """
         role = self._normalize_role(role)
-        chain = self.fallback_chain(role, sensitivity)
-        if not chain:
-            raise ValueError("secret data must not leave the machine")
-        assigned = self._role_providers.get(role)
+        with self._lock:
+            chain = self.fallback_chain(role, sensitivity, provider=provider)
+            if not chain:
+                raise ValueError("secret data must not leave the machine")
+            assigned = provider if provider is not None else self._role_providers.get(role)
         cloud_candidates = [c for c in chain if c.is_cloud_backed]
         # High-complexity work escalates to the strongest provider, but
         # only for roles whose division allows it (PLANNER per
@@ -788,11 +851,27 @@ class Gateway:
                     role, target.name, None, target.cost_per_call, True, True
                 )
             return self._complete_with(role, target, prompt, escalated=True)
+        from .cli_providers import format_limit_reached
+
         errors: list[str] = []
         for index, config in enumerate(chain):
             if not self.is_available(config.name):
+                with self._lock:
+                    last_err = self._last_errors.get(config.name)
+                if last_err:
+                    errors.append(last_err)
+                else:
+                    errors.append(f"provider {config.name} (model {config.model}) in cooldown")
                 continue
             if not self.check_budget(config.name):
+                tool_name = (config.cli_binary or config.name) if config.kind == "cli" else config.name
+                errors.append(
+                    format_limit_reached(
+                        tool_name, config.model,
+                        provider_name=config.name,
+                        detail="daily/monthly budget limit reached",
+                    )
+                )
                 continue
             if (
                 config.is_cloud_backed
@@ -812,42 +891,69 @@ class Gateway:
                 # (e.g. the benchmark) scored silent 0.00s. All
                 # failures are listed -- the first is usually the
                 # provider the role actually wanted.
-                errors.append(f"provider {config.name}: {exc}")
-                self.mark_failure(config.name)
+                exc_msg = str(exc)
+                if "limit reached" in exc_msg.lower():
+                    errors.append(exc_msg)
+                    self.mark_failure(config.name, error=exc_msg)
+                else:
+                    msg = f"provider {config.name} (model {config.model}): {exc_msg}"
+                    errors.append(msg)
+                    self.mark_failure(config.name, error=msg)
                 continue
+            with self._lock:
+                self._failures.pop(config.name, None)
+                self._last_errors.pop(config.name, None)
             self.record_usage(config.name)
             self.note_success(role)
             return self._result(
                 role, config.name, text, config.cost_per_call, False, index > 0
             )
+        ordered_errors = (
+            [e for e in errors if "limit reached" in e.lower()]
+            + [e for e in errors if "limit reached" not in e.lower()]
+        )
         return self._result(
             role, None, None, 0.0, False, False,
             error=("no provider available or budget exceeded"
-                   + (f" ({'; '.join(errors)})" if errors else "")),
+                   + (f" ({'; '.join(ordered_errors)})" if ordered_errors else "")),
         )
 
     def _complete_with(
         self, role: str, config: ProviderConfig, prompt: str, *, escalated: bool
     ) -> dict:
         """Call one already-approved provider for ``complete``."""
+        from .cli_providers import format_limit_reached
+
         if not self.is_available(config.name):
+            with self._lock:
+                last_err = self._last_errors.get(config.name)
             return self._result(
                 role, None, None, 0.0, False, False,
-                error=f"provider {config.name} is in cooldown",
+                error=last_err or f"provider {config.name} is in cooldown",
             )
         if not self.check_budget(config.name):
+            tool_name = (config.cli_binary or config.name) if config.kind == "cli" else config.name
             return self._result(
                 role, None, None, 0.0, False, False,
-                error=f"budget exceeded for provider {config.name}",
+                error=format_limit_reached(
+                    tool_name, config.model,
+                    provider_name=config.name,
+                    detail="daily/monthly budget exceeded",
+                ),
             )
         try:
             text = self._call_provider(config, prompt)
         except Exception as exc:
-            self.mark_failure(config.name)
+            exc_msg = str(exc)
+            self.mark_failure(config.name, error=exc_msg)
             return self._result(
                 role, None, None, 0.0, False, False,
-                error=f"provider {config.name} failed: {exc}",
+                error=(exc_msg if "limit reached" in exc_msg.lower()
+                       else f"provider {config.name} failed: {exc_msg}"),
             )
+        with self._lock:
+            self._failures.pop(config.name, None)
+            self._last_errors.pop(config.name, None)
         self.record_usage(config.name)
         self.note_success(role)
         return self._result(
@@ -1042,7 +1148,6 @@ class Gateway:
                 "provider": config.name,
                 "error": "budget exceeded",
             }
-        self._count_use(config.name)
         url, payload = self._payload(config, messages)
         headers = self._headers(config)
         try:
@@ -1089,4 +1194,5 @@ class Gateway:
                 "provider": config.name,
                 "error": "model error: unexpected response",
             }
+        self._count_use(config.name)
         return {"ok": True, "text": text, "provider": config.name, "error": None}
